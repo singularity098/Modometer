@@ -31,10 +31,13 @@ A VST3 plugin for Linux, by Kaia, that counts every note you play, forever.
 - **Habits**: your streak, a calendar of the year, when in the week you play, sessions, and
   personal bests. **Review**: the highlights of any range, a "year in review" for a year.
 - The counter screen shows your streak, and celebrates milestones (1,000 notes, 10,000, ...,
-  1,000,000 ...), your best day and your busiest minute.
-- The window can be resized to any size and shape: drag the edge of the plugin window and the layout
-  scales and stretches to fill it. Each instance remembers its size.
-- Very light: the audio thread only pushes a few bytes per note into a lock-free queue. The window
+  1,000,000 ...; for audio profiles 1 hour, 10, 25, 50, 100 ...), your best day and your busiest
+  minute.
+- The window can be resized to any shape: drag the edge of the plugin window and the layout scales
+  and stretches to fill it (each side from 0.75x to 3x of the default 800 x 450). Each instance
+  remembers its size.
+- Very light: the audio thread only pushes a few bytes per note into a lock-free queue (an audio
+  profile also scans each block for its peak). All analysis runs on a background thread. The window
   draws only when something changes. Saves happen every 30 seconds, and only if you played.
 
 ![Stats](docs/images/stats.png)
@@ -64,8 +67,9 @@ the plugin instead:
   goes up by the second and shows **playing**.
 - Short pauses keep the clock running. After 4 seconds of silence it stops, until you play again.
   Those 4 seconds count as playing (the clock showed them).
-- The stats show the time played on the timeline and in the habits (calendar, when you play,
-  sessions, best day and week). The note pages (rhythm, keys, review) don't apply.
+- The stats show the time played on the **Overview** timeline and on the **Habits** page (calendar,
+  when you play, sessions, best day and week). The note pages (Rhythm, Kit/Keys, Review) and the
+  Drums view don't apply, so they're hidden. Milestones are in hours played.
 - Put it in the track's Input FX like the MIDI counter, so only your live input is timed. The audio
   still passes through untouched.
 
@@ -152,7 +156,8 @@ pace. Very slow, sparse playing will read a little low.
 Every push is built and tested by GitHub Actions. To get a build without compiling: open the
 repository's **Actions** tab, pick the latest **Build** run, and download the
 `Modometer-<version>-linux-x86_64` artifact at the bottom. Unzip it and copy `Modometer.vst3` into
-`~/.vst3` (delete an older `Modometer.vst3`, or `MIDI-Counter.vst3` from before the rename, there, if any). It needs glibc 2.35 or newer (Ubuntu 22.04 and later, and most current distros).
+`~/.vst3` (delete an older `Modometer.vst3`, or `MIDI-Counter.vst3` from before the rename, there,
+if any). It needs glibc 2.35 or newer (Ubuntu 22.04 and later, and most current distros).
 
 To build it yourself you need Rust (stable); X11 and OpenGL are loaded at run time.
 
@@ -169,14 +174,18 @@ Counts are saved in `~/.local/share/modometer/profiles/<profile>/` (or under `$X
 `.local` is a hidden folder: press Ctrl+H in your file manager to see it. To keep the data in a
 synced folder, move that `modometer` folder there and symlink it back.
 
-Each profile's folder holds its month logs, `totals.cache`, and `settings.txt` (drum names and the
-retrigger guard):
+Each profile's folder holds its month logs, `totals.cache`, and `settings.txt` (drum names, the
+retrigger guard and the hi-hat pedal):
 
 ```
 retrigger-ms 30
+hihat-pedal-cc 4
 note 36 Kick
 note 38 Snare
 ```
+
+`hihat-pedal-cc` is only there when the hi-hat pedal is on. An audio profile's `settings.txt` starts
+with `type audio` and `audio-threshold-db -50`.
 
 The plugin rewrites `settings.txt` when you change something in the Drums view, and picks up edits
 made by hand within 30 seconds.
@@ -191,8 +200,7 @@ That's the UTC minute, the number of notes, then how often each note (`n`) and e
 came up. More fields follow with the analysis (tempo, timing, ...), listed in
 [docs/Requirements.md](docs/Requirements.md). Files are only ever appended to.
 
-An audio profile's lines hold seconds of playing instead of notes (`2026-11-05T15:04Z 42`), and its
-`settings.txt` starts with `type audio`.
+An audio profile's lines hold seconds of playing instead of notes (`2026-11-05T15:04Z 42`).
 
 When a month is over (from the month after next), Modometer compacts it: one line per minute,
 gzipped, as `2026-09.log.gz`. Read it with `zcat` or `zless`. That keeps a year of playing to a few
@@ -209,10 +217,25 @@ cargo run --example preview
 ```
 
 `preview` opens the window on its own with made-up data (`--stats` or `--kit` to start on the stats
-or drums view, `--page rhythm|kit|habits|review` for a stats page, `--chart velocity|tempo|timing`
-for the timeline, `--profile Drums` for the drum kit, `--profile Bass` for an audio profile,
-`--size 1200x500` for another window size, `--screenshot file.png` to save a frame and exit). `embed_test` (`-- 6 --resize` to test resizing) embeds the editor into a parent
-window through the VST3 view interface, as a host does.
+or drums view, `--page overview|rhythm|kit|habits|review` for a stats page,
+`--chart notes|time|velocity|tempo|timing` for the timeline, `--profile Drums` for the drum kit,
+`--profile Bass` for an audio profile, `--size 1200x500` for another window size,
+`--screenshot file.png` to save a frame and exit).
+
+```bash
+cargo run --example embed_test -- 6 --resize
+```
+
+`embed_test` embeds the editor into a parent window through the VST3 view interface, as a host does,
+for the given number of seconds (`--resize` grows the window halfway through).
+
+To take screenshots without a display:
+
+```bash
+xvfb-run -a -s "-screen 0 1024x768x24 +extension GLX" cargo run --example preview -- --stats --screenshot out.png
+```
+
+`MODOMETER_DATA_DIR` points the plugin at another data folder (the tests and tools use it).
 
 ## License
 
