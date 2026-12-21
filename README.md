@@ -240,3 +240,11 @@ xvfb-run -a -s "-screen 0 1024x768x24 +extension GLX" cargo run --example previe
 ## License
 
 MIT. The Jost font is under the SIL Open Font License (`resources/fonts/OFL.txt`).
+
+<p align="center">
+  <sub>Modometer is free software by</sub><br><br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/branding/lunar-magma-dark.svg">
+    <img src="resources/branding/lunar-magma-light.svg" alt="Lunar Magma" width="200">
+  </picture>
+</p>

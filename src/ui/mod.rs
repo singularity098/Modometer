@@ -7,6 +7,7 @@
 //! and mouse movement redraws only when what's under the mouse changes.
 
 mod kit;
+mod lunar_magma;
 mod pages;
 pub mod theme;
 
@@ -37,6 +38,8 @@ pub struct Options {
     pub start_in_stats: bool,
     /// Open on the drums view (for the preview tool).
     pub start_in_kit: bool,
+    /// Open with the About box shown (for the preview tool).
+    pub start_in_about: bool,
     /// The stats page to open on, by name: overview, rhythm, kit, habits, review (preview tool).
     pub page: Option<String>,
     /// What the timeline shows, by name: notes, time, velocity, tempo, timing (preview tool).
@@ -107,6 +110,8 @@ enum Action {
     SaveDrum,
     RemoveDrum(u8),
     Retrigger(i32),
+    /// What Modometer is, and who makes it.
+    ShowAbout,
     /// Swallows clicks on a panel.
     None,
 }
@@ -175,6 +180,7 @@ const CHEER_ANIMATION: Duration = Duration::from_millis(2600);
 
 enum Overlay {
     None,
+    About,
     Profiles { scroll: usize },
     NewProfile { text: String, error: Option<String>, audio: bool },
     /// Waiting for a hit; `since` is the monitor's sequence number when Learn was pressed.
@@ -273,7 +279,7 @@ impl Editor {
             } else {
                 View::Counter
             },
-            overlay: Overlay::None,
+            overlay: if options.start_in_about { Overlay::About } else { Overlay::None },
             mouse: (-1.0, -1.0),
             regions: Vec::new(),
             tips: Vec::new(),
@@ -421,6 +427,7 @@ impl Editor {
                 ui.overlay = Overlay::Profiles { scroll: 0 };
             }
             Action::CloseOverlay => ui.overlay = Overlay::None,
+            Action::ShowAbout => ui.overlay = Overlay::About,
             Action::SelectProfile(name) => {
                 self.shared.select_profile(&name);
                 ui.kit = self.shared.kit();
@@ -657,6 +664,9 @@ impl Editor {
         let w = self.w();
         // The logo, top left.
         let logo_w = self.draw_logo(c, 26.0, 38.0, 26.0);
+        // A click on it says what this is.
+        let r = Rect::new(20.0, 10.0, logo_w + 12.0, 44.0);
+        ui.regions.push((r, Action::ShowAbout));
 
         // Profile picker, right of the logo.
         let name = ui.snapshot.profile.clone();
@@ -929,6 +939,35 @@ impl Editor {
             self.text(c, r.x + r.w / 2.0, r.y + r.h / 2.0, s, 13.5, if hovered { theme::text() } else { theme::dim() }, Align::Center);
             ui.regions.push((r, a));
         }
+    }
+
+    fn draw_about(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui) {
+        let (w, h) = (self.w(), self.h());
+        let mut p = Path::new();
+        p.rect(0.0, 0.0, w, h);
+        c.fill_path(&p, &Paint::color(Color::rgba(0, 0, 0, 150)));
+        ui.regions.push((Rect::new(0.0, 0.0, w, h), Action::CloseOverlay));
+        let panel = Rect::new(w / 2.0 - 190.0, h / 2.0 - 180.0, 380.0, 360.0);
+        Self::rounded(c, panel, 8.0, Some(theme::popup_fill()), Some(theme::window_gradient(140)));
+        ui.regions.push((panel, Action::None));
+        let cx = w / 2.0;
+        // Drawn out of sight first: the logo's width is only known once it's drawn.
+        let logo_w = self.draw_logo(c, -1000.0, -1000.0, 32.0);
+        self.draw_logo(c, cx - logo_w / 2.0, panel.y + 54.0, 32.0);
+        let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+        self.text(c, cx, panel.y + 94.0, version, 13.0, theme::dim(), Align::Center);
+        self.text(c, cx, panel.y + 116.0, "Counts every note you play, forever", 13.0, theme::dim(), Align::Center);
+        Self::hline(c, panel.x + 24.0, panel.x + panel.w - 24.0, panel.y + 140.0, theme::hairline());
+        self.label(c, cx, panel.y + 164.0, "Free software by", theme::dim(), Align::Center);
+        let logo_w = 190.0;
+        lunar_magma::draw(c, cx - logo_w / 2.0, panel.y + 180.0, logo_w, theme::text());
+        let y = panel.y + 180.0 + lunar_magma::height(logo_w);
+        self.text(c, cx, y + 24.0, "MIT license  ·  github.com/singularity098/Modometer", 12.0, theme::dim(), Align::Center);
+        let r = Rect::new(cx - 44.0, panel.y + panel.h - 46.0, 88.0, 30.0);
+        let hovered = r.contains(ui.mouse);
+        Self::rounded(c, r, 4.0, hovered.then(theme::hover_fill), Some(Paint::color(theme::hairline())));
+        self.text(c, cx, r.y + r.h / 2.0, "Close", 13.5, if hovered { theme::text() } else { theme::dim() }, Align::Center);
+        ui.regions.push((r, Action::CloseOverlay));
     }
 
     /// Bars in `area`, with hover tips. `labels` gives each bar's tooltip title.
@@ -1468,6 +1507,10 @@ impl Editor {
         // Draw overlays with the hover state they'd have (overlay set back first).
         match &mut overlay {
             Overlay::None => self.draw_tooltip(c, ui),
+            Overlay::About => {
+                ui.overlay = Overlay::About;
+                self.draw_about(c, ui);
+            }
             Overlay::Profiles { scroll } => {
                 let mut s = *scroll;
                 ui.overlay = Overlay::Profiles { scroll: s };
@@ -1565,7 +1608,7 @@ impl Editor {
                 }
                 true
             }
-            Overlay::Profiles { .. } | Overlay::Learn { .. } => {
+            Overlay::About | Overlay::Profiles { .. } | Overlay::Learn { .. } => {
                 if ev.key == Key::Named(NamedKey::Escape) {
                     ui.overlay = Overlay::None;
                     return true;

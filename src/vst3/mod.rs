@@ -32,7 +32,7 @@ use crate::store::{self, Store};
 const PEDAL_PARAM: ParamID = 1;
 
 pub const PLUGIN_NAME: &str = "Modometer";
-pub const VENDOR: &str = "Kaia";
+pub const VENDOR: &str = "Lunar Magma";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const URL: &str = "https://github.com/singularity098/modometer";
 const STATE_MAGIC: &[u8] = b"MODOMETER1\n";

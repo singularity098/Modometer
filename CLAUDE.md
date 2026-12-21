@@ -7,7 +7,7 @@ convention or command changes, update it in the same commit.
 
 Modometer: a VST3 plugin (Linux, Reaper) in Rust that counts every MIDI note played, per profile,
 forever, with stats. Audio profiles count the time an audio signal comes in instead. Vendor
-"Kaia". MIT.
+"Lunar Magma" (owner, 2026-12-21; was "Kaia"). MIT.
 
 - **Requirements and decisions**: `docs/Requirements.md` is the source of truth; record new decisions
   there.
@@ -79,3 +79,7 @@ resources/fonts/        Jost (OFL)
 - `MODOMETER_DATA_DIR` overrides the data folder (tests and tools use it).
 
 New source files start with `// SPDX-License-Identifier: MIT` and `// Copyright (c) 2026 singularity098`.
+
+## Lunar Magma, About and the license
+
+- Lunar Magma is the name the owner publishes this software under (owner, 2026-12-21). The About box (`draw_about` in `src/ui/mod.rs`, opened by clicking the logo on the counter; preview: `--about`) shows its logo, drawn as paths in our gradient (`src/ui/lunar_magma.rs`); the README uses `resources/branding/lunar-magma-*.svg`.

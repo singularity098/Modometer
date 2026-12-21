@@ -29,6 +29,8 @@ record new decisions here.
   what you play").
 - **Platform and host**: Linux and Reaper for now.
 - **Format**: VST3 only; LV2 skipped for now.
+- **About** (owner, 2026-12-21): Lunar Magma is the name this software is published under. Clicking the
+  logo on the counter opens an About box with the version, Lunar Magma's logo in our gradient and the license.
 - **License**: MIT. Because of this the plugin uses the MIT-licensed `vst3` crate with its own small
   VST3 layer, not nih-plug, whose VST3 bindings are GPLv3.
 - **Velocity is tracked** (per minute, all 127 values).
@@ -36,7 +38,7 @@ record new decisions here.
 - **Background**: plain near-black, no image.
 - **Data location**: the normal app-data folder (`~/.local/share/modometer`); the owner will
   symlink it into a synced folder.
-- **Name**: "Modometer", developer/vendor "Kaia". On disk the bundle is `Modometer.vst3`
+- **Name**: "Modometer", developer/vendor "Lunar Magma" (owner, 2026-12-21; was "Kaia"). On disk the bundle is `Modometer.vst3`
   (with `Modometer.so` inside). Renamed from "MIDI Counter" (owner, 2026-11-05): crate `modometer`,
   data folder `modometer`, `MODOMETER_DATA_DIR`. No migration of old data or saved plugin state (the
   owner moves the files). The VST3 class ID is unchanged, so Reaper projects still find the plugin.

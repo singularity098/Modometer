@@ -110,7 +110,7 @@ fn host_round_trip() {
         let mut info: PFactoryInfo = std::mem::zeroed();
         assert_eq!(factory.getFactoryInfo(&mut info), kResultOk);
         let vendor = std::ffi::CStr::from_ptr(info.vendor.as_ptr()).to_str().unwrap().to_string();
-        assert_eq!(vendor, "Kaia");
+        assert_eq!(vendor, "Lunar Magma");
         assert_eq!(factory.countClasses(), 1);
         let f2 = factory.cast::<IPluginFactory2>().unwrap();
         let mut ci2: PClassInfo2 = std::mem::zeroed();

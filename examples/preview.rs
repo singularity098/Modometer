@@ -13,6 +13,7 @@
 //! cargo run --example preview -- --profile Drums    # start on the drum kit profile
 //! cargo run --example preview -- --kit              # drums view
 //! cargo run --example preview -- --profile Bass     # an audio profile (time played)
+//! cargo run --example preview -- --about            # the About box
 //! cargo run --example preview -- --size 1200x500    # a window of another size or shape
 //! cargo run --example preview -- --screenshot a.png # save the first frame and exit
 //! ```
@@ -162,6 +163,7 @@ fn main() {
     let screenshot = arg("--screenshot").map(Into::into);
     let start_in_stats = args.iter().any(|a| a == "--stats") || arg("--page").is_some() || arg("--chart").is_some();
     let start_in_kit = args.iter().any(|a| a == "--kit");
+    let start_in_about = args.iter().any(|a| a == "--about");
     let root = std::env::var_os("MODOMETER_DATA_DIR")
         .map(Into::into)
         .unwrap_or_else(|| std::env::temp_dir().join("modometer-preview"));
@@ -226,7 +228,7 @@ fn main() {
         });
     }
 
-    let options = Options { screenshot, start_in_stats, start_in_kit, page: arg("--page"), chart: arg("--chart") };
+    let options = Options { screenshot, start_in_stats, start_in_kit, start_in_about, page: arg("--page"), chart: arg("--chart") };
     let (w, h) = arg("--size")
         .and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
         .unwrap_or((800, 450));
