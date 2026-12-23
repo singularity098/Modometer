@@ -80,6 +80,17 @@ resources/fonts/        Jost (OFL)
 
 New source files start with `// SPDX-License-Identifier: MIT` and `// Copyright (c) 2026 singularity098`.
 
+## Versions, builds and updates
+
+(owner, 2026-12-23) The version is in `Cargo.toml` (each part 255 at most; hosts get the version
+only), the build is the `build.yml` run number (never rename the file: that restarts the count), the
+channel release, dev or local (`APP_BUILD` / `APP_CHANNEL` at compile time). CI publishes main to the
+rolling `dev` pre-release and a `v<version>` tag as a release (`.github/scripts/publish-release.sh`).
+`src/update.rs` has the About line and the daily update check (off by default in local builds; set in
+the About box, kept in `update.json` in the data folder): it only notifies and links, never downloads
+or installs, and never runs on the audio thread; `ModuleExit` waits for a check still running. Keep
+Actions artifact names (Yoink follows them). Never create a version tag or release without asking.
+
 ## Lunar Magma, About and the license
 
 - Lunar Magma is the name the owner publishes this software under (owner, 2026-12-21). The About box (`draw_about` in `src/ui/mod.rs`, opened by clicking the logo on the counter; preview: `--about`) shows its logo, drawn as paths in our gradient (`src/ui/lunar_magma.rs`); the README uses `resources/branding/lunar-magma-*.svg`.

@@ -626,5 +626,6 @@ pub extern "system" fn ModuleEntry(_library_handle: *mut c_void) -> bool {
 #[cfg(target_os = "linux")]
 #[no_mangle]
 pub extern "system" fn ModuleExit() -> bool {
+    crate::update::join_checks();
     true
 }

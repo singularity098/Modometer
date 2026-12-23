@@ -5,8 +5,15 @@ name: Build
 
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+# Which build this is: the run number, and release for a v* tag, else dev.
+env:
+  APP_BUILD: ${{ github.run_number }}
+  APP_CHANNEL: ${{ github.ref_type == 'tag' && 'release' || 'dev' }}
 
 jobs:
   linux:
@@ -42,3 +49,38 @@ jobs:
           name: Modometer-${{ steps.version.outputs.version }}-linux-x86_64
           path: target/bundle/
           if-no-files-found: error
+
+  # A passing build of main replaces the files of the rolling "dev" pre-release; a v* tag becomes a
+  # release. It only packs what was built above (.github/scripts/publish-release.sh).
+  publish:
+    needs: linux
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Pack
+        # The artifact holds the bundle, without its library's executable bit
+        run: |
+          mkdir dist
+          for dir in artifacts/Modometer-*; do
+            find "$dir" -name '*.so' -exec chmod +x {} +
+            tar -C "$dir" -czf "dist/$(basename "$dir").tar.gz" .
+          done
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APP_NAME: Modometer
+          APP_NOTES: Extract into ~/.vst3, then rescan plugins in your DAW.
+        run: |
+          APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          export APP_VERSION
+          .github/scripts/publish-release.sh "Linux (VST3, x86_64)=dist/*.tar.gz"

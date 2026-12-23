@@ -8,5 +8,6 @@ pub mod kit;
 pub mod session;
 pub mod stats;
 pub mod store;
+mod update;
 pub mod ui;
 pub mod vst3;

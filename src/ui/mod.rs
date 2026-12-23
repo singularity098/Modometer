@@ -27,6 +27,7 @@ use keyboard_types::{Key, KeyState, NamedKey};
 
 use crate::kit::{Kind, Kit, RETRIGGER_CHOICES};
 use crate::session::{Cheer, Shared, Snapshot};
+use crate::update;
 use crate::stats::{self, Bucket, History, Query, Span, Stats};
 use theme::{commas, WithAlpha, HEIGHT, WIDTH};
 
@@ -112,6 +113,11 @@ enum Action {
     Retrigger(i32),
     /// What Modometer is, and who makes it.
     ShowAbout,
+    ToggleUpdates,
+    /// The update channel: development builds (true) or releases.
+    UpdateChannel(bool),
+    OpenUpdate,
+    DismissUpdate,
     /// Swallows clicks on a panel.
     None,
 }
@@ -190,6 +196,9 @@ enum Overlay {
 }
 
 struct Ui {
+    watch: update::Watch,
+    /// What the last look at `watch` showed.
+    update_shown: update::Shown,
     view: View,
     overlay: Overlay,
     mouse: (f32, f32),
@@ -261,6 +270,12 @@ impl Editor {
         let _ = ctx.set_mouse_cursor(MouseCursor::Text);
         let _ = ctx.set_mouse_cursor(MouseCursor::Default);
 
+        let mut watch = update::Watch::new(
+            shared.store().root().join("update.json"),
+            "singularity098/modometer",
+            "Modometer",
+            env!("CARGO_PKG_VERSION"),
+        );
         let snapshot = shared.snapshot();
         let cheer = snapshot.cheer.clone();
         let span = Span::Week;
@@ -314,6 +329,8 @@ impl Editor {
             seen_recent: shared.recent_seq(),
             screenshot_done: false,
             profile_x: 16.0,
+            update_shown: watch.shown(),
+            watch,
         };
         let editor = Editor {
             ctx,
@@ -428,6 +445,25 @@ impl Editor {
             }
             Action::CloseOverlay => ui.overlay = Overlay::None,
             Action::ShowAbout => ui.overlay = Overlay::About,
+            Action::ToggleUpdates => {
+                ui.watch.set_enabled(!ui.update_shown.check);
+                ui.update_shown = ui.watch.shown();
+            }
+            Action::UpdateChannel(dev) => {
+                ui.watch.set_dev(dev);
+                ui.update_shown = ui.watch.shown();
+            }
+            Action::OpenUpdate => {
+                let url = ui.watch.page_url();
+                if let Ok(mut child) = std::process::Command::new("xdg-open").arg(url).spawn() {
+                    // Reaped, so no zombie is left in the host.
+                    std::thread::spawn(move || child.wait());
+                }
+            }
+            Action::DismissUpdate => {
+                ui.watch.dismiss();
+                ui.update_shown = ui.watch.shown();
+            }
             Action::SelectProfile(name) => {
                 self.shared.select_profile(&name);
                 ui.kit = self.shared.kit();
@@ -941,21 +977,38 @@ impl Editor {
         }
     }
 
+    /// A newer build is out: along the bottom of the counter, with a way to close it.
+    fn draw_update_notice(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui) {
+        if ui.update_shown.notice.is_empty() {
+            return;
+        }
+        let notice = ui.update_shown.notice.clone();
+        let text_w = self.measure(c, &notice, 13.5, 400.0);
+        let r = Rect::new((self.w() - text_w - 130.0) / 2.0, self.h() - 40.0, text_w + 130.0, 30.0);
+        Self::rounded(c, r, 4.0, Some(theme::popup_fill()), Some(theme::window_gradient(140)));
+        ui.regions.push((r, Action::None));
+        self.text(c, r.x + 12.0, r.y + r.h / 2.0, &notice, 13.5, theme::text(), Align::Left);
+        let open = Rect::new(r.x + text_w + 20.0, r.y, 56.0, r.h);
+        self.button(c, ui, open, "Open", false, Action::OpenUpdate);
+        let close = Rect::new(open.x + open.w, r.y, 48.0, r.h);
+        self.button(c, ui, close, "Close", false, Action::DismissUpdate);
+    }
+
     fn draw_about(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui) {
         let (w, h) = (self.w(), self.h());
         let mut p = Path::new();
         p.rect(0.0, 0.0, w, h);
         c.fill_path(&p, &Paint::color(Color::rgba(0, 0, 0, 150)));
         ui.regions.push((Rect::new(0.0, 0.0, w, h), Action::CloseOverlay));
-        let panel = Rect::new(w / 2.0 - 190.0, h / 2.0 - 180.0, 380.0, 360.0);
+        let panel = Rect::new(w / 2.0 - 190.0, h / 2.0 - 205.0, 380.0, 410.0);
         Self::rounded(c, panel, 8.0, Some(theme::popup_fill()), Some(theme::window_gradient(140)));
         ui.regions.push((panel, Action::None));
         let cx = w / 2.0;
         // Drawn out of sight first: the logo's width is only known once it's drawn.
         let logo_w = self.draw_logo(c, -1000.0, -1000.0, 32.0);
         self.draw_logo(c, cx - logo_w / 2.0, panel.y + 54.0, 32.0);
-        let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-        self.text(c, cx, panel.y + 94.0, version, 13.0, theme::dim(), Align::Center);
+        let version = update::version_line(env!("CARGO_PKG_VERSION"), update::build(), update::channel());
+        self.text(c, cx, panel.y + 94.0, &version, 13.0, theme::dim(), Align::Center);
         self.text(c, cx, panel.y + 116.0, "Counts every note you play, forever", 13.0, theme::dim(), Align::Center);
         Self::hline(c, panel.x + 24.0, panel.x + panel.w - 24.0, panel.y + 140.0, theme::hairline());
         self.label(c, cx, panel.y + 164.0, "Free software by", theme::dim(), Align::Center);
@@ -963,6 +1016,23 @@ impl Editor {
         lunar_magma::draw(c, cx - logo_w / 2.0, panel.y + 180.0, logo_w, theme::text());
         let y = panel.y + 180.0 + lunar_magma::height(logo_w);
         self.text(c, cx, y + 24.0, "MIT license  ·  github.com/singularity098/Modometer", 12.0, theme::dim(), Align::Center);
+        // The update check: on or off, and which builds.
+        let (check, dev) = (ui.update_shown.check, ui.update_shown.dev);
+        let top = panel.y + panel.h - 92.0;
+        let mut x = cx - 172.0;
+        for (label, width, selected, action) in [
+            (if check { "Update check: on" } else { "Update check: off" }, 150.0, false, Action::ToggleUpdates),
+            ("Releases", 84.0, !dev, Action::UpdateChannel(false)),
+            ("Dev builds", 98.0, dev, Action::UpdateChannel(true)),
+        ] {
+            let r = Rect::new(x, top, width, 28.0);
+            let hovered = r.contains(ui.mouse);
+            Self::rounded(c, r, 4.0, (hovered || selected).then(theme::hover_fill), Some(Paint::color(theme::hairline())));
+            let color = if hovered || selected { theme::text() } else { theme::dim() };
+            self.text(c, r.x + r.w / 2.0, r.y + r.h / 2.0, label, 13.0, color, Align::Center);
+            ui.regions.push((r, action));
+            x += width + 6.0;
+        }
         let r = Rect::new(cx - 44.0, panel.y + panel.h - 46.0, 88.0, 30.0);
         let hovered = r.contains(ui.mouse);
         Self::rounded(c, r, 4.0, hovered.then(theme::hover_fill), Some(Paint::color(theme::hairline())));
@@ -1499,7 +1569,10 @@ impl Editor {
         ui.regions.clear();
         ui.tips.clear();
         match ui.view {
-            View::Counter => self.draw_counter(c, ui),
+            View::Counter => {
+                self.draw_counter(c, ui);
+                self.draw_update_notice(c, ui);
+            }
             View::Stats => self.draw_stats(c, ui),
             View::Kit => self.draw_kit(c, ui),
         }
@@ -1639,6 +1712,10 @@ impl WindowHandler for Editor {
         let generation = self.shared.generation.load(std::sync::atomic::Ordering::Relaxed);
         let stats_ready = ui.incoming.lock().map(|s| s.is_some()).unwrap_or(false);
         let sparkling = ui.cheer_started.is_some_and(|t| t.elapsed() < CHEER_ANIMATION + Duration::from_millis(100));
+        if ui.watch.tick() {
+            ui.update_shown = ui.watch.shown();
+            self.ctx.request_redraw();
+        }
         let recent = self.shared.recent_seq();
         let recent_changed = recent != ui.seen_recent;
         if recent_changed {

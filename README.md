@@ -153,11 +153,16 @@ pace. Very slow, sparse playing will read a little low.
 
 ## Building and installing
 
-Every push is built and tested by GitHub Actions. To get a build without compiling: open the
-repository's **Actions** tab, pick the latest **Build** run, and download the
-`Modometer-<version>-linux-x86_64` artifact at the bottom. Unzip it and copy `Modometer.vst3` into
+To get a build without compiling (no GitHub account needed), download the `.tar.gz` of the
+[latest release](https://github.com/singularity098/modometer/releases/latest), or of the
+[development build](https://github.com/singularity098/modometer/releases/tag/dev) of the newest
+code. Extract it and copy `Modometer.vst3` into
 `~/.vst3` (delete an older `Modometer.vst3`, or `MIDI-Counter.vst3` from before the rename, there,
 if any). It needs glibc 2.35 or newer (Ubuntu 22.04 and later, and most current distros).
+
+Once a day the plugin's window looks whether there's a newer build and shows a notice that opens
+its release page; click the logo to turn that off or to include development builds. It never
+downloads or installs anything.
 
 To build it yourself you need Rust (stable); X11 and OpenGL are loaded at run time.
 
