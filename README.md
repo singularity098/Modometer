@@ -13,23 +13,21 @@ A VST3 plugin for Linux, by Kaia, that counts every note you play, forever.
 - **Drum map**: name your pads ("Snare", "Crash 2", anything) with **Learn**, per profile, and see
   hits per drum in the stats.
 - Changes nothing: audio passes through bit for bit, and MIDI goes on to the next plugin untouched.
-- **Stats**: notes per minute, hour, day, week, month or year over any hour, day, week, month or year
-  (or all time); which notes you play most (by pitch class or by note, with General MIDI drum names),
-  your likely scale, and how hard you play (velocity).
-- **Time played**: how long you played in any range, notes a minute (average and busiest minute),
-  and the average per hour, day, week, month or year. A minute with only a few notes (the start or
-  end of a session) counts as part of a minute, measured against your usual pace (see "How time
-  played is worked out" below). The timeline shows notes, time, average velocity, tempo or timing.
+- **History**: a calendar heatmap of every day you played. Click a day, month or year to see it:
+  when you played, and that range in review (time, days, sessions, your busiest day and minute).
+  Your streaks and personal bests are always in view.
+- **Time played**: how long you played in any range, notes a minute, and the average a day. A minute
+  with only a few notes (the start or end of a session) counts as part of a minute, measured against
+  your usual pace (see "How time played is worked out" below).
 - **Rhythm, no click needed**: the tempo you play at, worked out from your notes (and the project's
   tempo while Reaper's transport plays), with the most common, median and average. **Timing**: how
   far your notes land from an imagined grid that follows your own tempo, which drums sit ahead or
-  behind, your swing, and whether you speed up or slow down.
-- **Kit**: per drum, share of hits, a velocity histogram, ghost notes and accents, and drums you
+  behind, your swing, and whether you speed up or slow down. Tempo, timing and velocity (how hard you
+  play) are shown over the range, so you can see them change.
+- **Kit**: per drum, share of hits, how hard you hit it, ghost notes and accents, and drums you
   hardly play; top speed, rolls and fills; ride vs hi-hat; how open you play the hi-hat (if you turn
-  on the hi-hat pedal). **Keys** profiles get chords, intervals, your range and the key of each
-  session instead.
-- **Habits**: your streak, a calendar of the year, when in the week you play, sessions, and
-  personal bests. **Review**: the highlights of any range, a "year in review" for a year.
+  on the hi-hat pedal). **Keys** profiles get chords, the notes you play and your likely scale,
+  intervals, your range and the key of each session instead.
 - The counter screen shows your streak, and celebrates milestones (1,000 notes, 10,000, ...,
   1,000,000 ...; for audio profiles 1 hour, 10, 25, 50, 100 ...), your best day and your busiest
   minute.
@@ -40,7 +38,7 @@ A VST3 plugin for Linux, by Kaia, that counts every note you play, forever.
   profile also scans each block for its peak). All analysis runs on a background thread. The window
   draws only when something changes. Saves happen every 30 seconds, and only if you played.
 
-![Stats](docs/images/stats.png)
+![History](docs/images/history.png)
 
 ![Rhythm](docs/images/rhythm.png)
 
@@ -67,9 +65,9 @@ the plugin instead:
   goes up by the second and shows **playing**.
 - Short pauses keep the clock running. After 4 seconds of silence it stops, until you play again.
   Those 4 seconds count as playing (the clock showed them).
-- The stats show the time played on the **Overview** timeline and on the **Habits** page (calendar,
-  when you play, sessions, best day and week). The note pages (Rhythm, Kit/Keys, Review) and the
-  Drums view don't apply, so they're hidden. Milestones are in hours played.
+- The stats show the time played on the **History** page (calendar, when you play, sessions, best day
+  and week). The note pages (Rhythm, Kit/Keys) and the Drums view don't apply, so they're hidden.
+  Milestones are in hours played.
 - Put it in the track's Input FX like the MIDI counter, so only your live input is timed. The audio
   still passes through untouched.
 
@@ -93,7 +91,7 @@ Click **Drums** on the counter screen.
   (Off, 10–150 ms). Real strokes on one drum are rarely closer than 40–50 ms; e-drum double triggers
   usually come within 5–20 ms.
 
-The stats view's notes panel has a **Drums** tab with hits per named drum (unnamed notes as Other).
+The stats view's **Kit** page has the hits per named drum (unnamed notes as Other).
 
 - **Hi-hat pedal**: turn it on to read the pedal's position (MIDI CC 4) with every hi-hat hit, for
   the Kit page's "how open" chart. It maps CC 4 to the plugin's "Hi-hat pedal" parameter. It's off
@@ -106,19 +104,20 @@ say what each drum is; unnamed notes count by their General MIDI meaning.
 
 ## The stats pages
 
-- **Overview**: the timeline, notes and velocity.
-- **Rhythm**: tempo and timing (below).
+Pick a range (**Day**, **Week**, **Month**, **Year** or **All**) and step through it with the arrows,
+or click the calendar. Changing the range keeps you at the date you're looking at; click the selected
+one again to go back to now. Hover over anything for the numbers.
+
+- **History**: the calendar, brighter for more, with the range you're looking at outlined. Click a
+  day or a month's name to go there. With more than a year of playing, **All** shows a row per year
+  and a cell per week; click a week or a year. Under it, when you play (weekdays by hour, or one day
+  in steps of five minutes) and the range in review. Pick **Year** for your year in review.
+- **Rhythm**: tempo, velocity and timing over the range (below).
 - **Kit** (drum profiles) or **Keys** (others).
 
   ![Kit](docs/images/kit.png)
 
   ![Keys](docs/images/keys.png)
-- **Habits**: streaks, the calendar (click a day to see it), when you play, sessions, personal bests.
-
-  ![Habits](docs/images/habits.png)
-- **Review**: the range at a glance. Pick **Year** for your year in review.
-
-  ![Review](docs/images/review.png)
 
 ### How tempo and timing are worked out
 
@@ -222,8 +221,8 @@ cargo run --example preview
 ```
 
 `preview` opens the window on its own with made-up data (`--stats` or `--kit` to start on the stats
-or drums view, `--page overview|rhythm|kit|habits|review` for a stats page,
-`--chart notes|time|velocity|tempo|timing` for the timeline, `--profile Drums` for the drum kit,
+or drums view, `--page history|rhythm|kit` for a stats page, `--span day|week|month|year|all` for its
+range, `--profile Drums` for the drum kit,
 `--profile Bass` for an audio profile, `--size 1200x500` for another window size,
 `--screenshot file.png` to save a frame and exit).
 

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDate;
 use baseview::gl::{GlConfig, GlContext};
 use baseview::{
     Event, EventStatus, HandlerError, MouseButton, MouseCursor, MouseEvent, ScrollDelta, TimerHandle,
@@ -28,7 +29,7 @@ use keyboard_types::{Key, KeyState, NamedKey};
 use crate::kit::{Kind, Kit, RETRIGGER_CHOICES};
 use crate::session::{Cheer, Shared, Snapshot};
 use crate::update;
-use crate::stats::{self, Bucket, History, Query, Span, Stats};
+use crate::stats::{self, History, Query, Span, Stats};
 use theme::{commas, WithAlpha, HEIGHT, WIDTH};
 
 #[derive(Clone, Default)]
@@ -41,10 +42,10 @@ pub struct Options {
     pub start_in_kit: bool,
     /// Open with the About box shown (for the preview tool).
     pub start_in_about: bool,
-    /// The stats page to open on, by name: overview, rhythm, kit, habits, review (preview tool).
+    /// The stats page to open on, by name: history, rhythm, kit (preview tool).
     pub page: Option<String>,
-    /// What the timeline shows, by name: notes, time, velocity, tempo, timing (preview tool).
-    pub chart: Option<String>,
+    /// The range the stats open on, by name: day, week, month, year, all (preview tool).
+    pub span: Option<String>,
 }
 
 /// Window settings to try, best first: multisampled, then plain (some drivers and virtual displays
@@ -93,16 +94,13 @@ enum Action {
     ShowStats,
     ShowCounter,
     Span(Span),
-    Bucket(Bucket),
     Prev,
     Next,
-    NoteMode(NoteMode),
-    ChartMode(ChartMode),
     Page(Page),
     TempoSource(TempoSource),
     TogglePedal,
-    /// Show one day (days from today) on the overview.
-    ShowDay(i32),
+    /// Show the day, week, month or year with this date in it (a click on the calendar).
+    Show(Span, NaiveDate),
     ShowKit,
     Learn,
     /// Open the naming dialog for a note.
@@ -129,38 +127,14 @@ enum View {
     Kit,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum NoteMode {
-    PitchClass,
-    All,
-    Drums,
-}
-
-impl NoteMode {
-    /// Drums for a drum kit, pitch classes for anything else.
-    fn default_for(kit: &Kit) -> NoteMode {
-        if kit.is_drums() { NoteMode::Drums } else { NoteMode::PitchClass }
-    }
-}
-
-/// What the timeline shows per bucket.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum ChartMode {
-    Notes,
-    Time,
-    Velocity,
-    Tempo,
-    Timing,
-}
-
 /// The stats view's pages.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Page {
-    Overview,
+    /// When and how much: the calendar, when you play, and the range in review.
+    History,
     Rhythm,
+    /// Kit for a drum kit, Keys for anything else.
     Kit,
-    Habits,
-    Review,
 }
 
 /// Which tempo the rhythm page shows.
@@ -220,8 +194,6 @@ struct Ui {
     loading: bool,
     pace: Arc<Mutex<PaceCache>>,
     history_cache: Arc<Mutex<HistoryCache>>,
-    note_mode: NoteMode,
-    chart_mode: ChartMode,
     page: Page,
     tempo_source: TempoSource,
     /// The celebration last shown, and when its sparkle started.
@@ -278,13 +250,11 @@ impl Editor {
         );
         let snapshot = shared.snapshot();
         let cheer = snapshot.cheer.clone();
-        let span = Span::Week;
+        let span = options.span.as_deref().and_then(|name| stats::SPANS.into_iter().find(|s| s.label().eq_ignore_ascii_case(name)));
         let page = match options.page.as_deref() {
             Some("rhythm") => Page::Rhythm,
             Some("kit") => Page::Kit,
-            Some("habits") => Page::Habits,
-            Some("review") => Page::Review,
-            _ => Page::Overview,
+            _ => Page::History,
         };
         let ui = Ui {
             view: if options.start_in_stats {
@@ -303,21 +273,13 @@ impl Editor {
             seen_hits: shared.hits_seen(),
             seen_generation: shared.generation.load(std::sync::atomic::Ordering::Relaxed),
             profiles: list_profiles(&shared),
-            query: Query { span, offset: 0, bucket: span.default_bucket() },
+            query: Query { span: span.unwrap_or(Span::Week), offset: 0 },
             stats: None,
             history: None,
             incoming: Arc::new(Mutex::new(None)),
             loading: false,
             pace: Arc::new(Mutex::new(None)),
             history_cache: Arc::new(Mutex::new(None)),
-            note_mode: NoteMode::default_for(&shared.kit()),
-            chart_mode: match options.chart.as_deref() {
-                Some("time") => ChartMode::Time,
-                Some("velocity") => ChartMode::Velocity,
-                Some("tempo") => ChartMode::Tempo,
-                Some("timing") => ChartMode::Timing,
-                _ => ChartMode::Notes,
-            },
             page,
             tempo_source: TempoSource::Played,
             // Already passed when the window opened: no sparkle.
@@ -421,7 +383,7 @@ impl Editor {
             let history = match cached {
                 Some((p, at, h)) if p == profile && at.elapsed() < HISTORY_MAX_AGE => h,
                 _ => {
-                    let h = Arc::new(History::compute(shared.store(), &profile, &pending));
+                    let h = Arc::new(History::compute(shared.store(), &profile, &pending, pace));
                     *history_cache.lock().unwrap() = Some((profile.clone(), Instant::now(), Arc::clone(&h)));
                     h
                 }
@@ -467,7 +429,6 @@ impl Editor {
             Action::SelectProfile(name) => {
                 self.shared.select_profile(&name);
                 ui.kit = self.shared.kit();
-                ui.note_mode = NoteMode::default_for(&ui.kit);
                 ui.overlay = Overlay::None;
                 if ui.view == View::Stats {
                     self.load_stats(ui);
@@ -492,11 +453,10 @@ impl Editor {
             }
             Action::ShowCounter => ui.view = View::Counter,
             Action::Span(span) => {
-                ui.query = Query { span, offset: 0, bucket: span.default_bucket() };
-                self.load_stats(ui);
-            }
-            Action::Bucket(bucket) => {
-                ui.query.bucket = bucket;
+                // Stay where you're looking; a second click goes back to now.
+                let today = chrono::Local::now().date_naive();
+                let date = if ui.query.span == span { today } else { ui.query.last_day(today) };
+                ui.query = Query::containing(span, date, today);
                 self.load_stats(ui);
             }
             Action::Prev => {
@@ -507,12 +467,9 @@ impl Editor {
                 ui.query.offset = (ui.query.offset + 1).min(0);
                 self.load_stats(ui);
             }
-            Action::NoteMode(mode) => ui.note_mode = mode,
-            Action::ChartMode(mode) => ui.chart_mode = mode,
             Action::Page(page) => ui.page = page,
-            Action::ShowDay(offset) => {
-                ui.query = Query { span: Span::Day, offset: offset.min(0), bucket: Span::Day.default_bucket() };
-                ui.page = Page::Overview;
+            Action::Show(span, date) => {
+                ui.query = Query::containing(span, date, chrono::Local::now().date_naive());
                 self.load_stats(ui);
             }
             Action::TempoSource(source) => ui.tempo_source = source,
@@ -570,7 +527,6 @@ impl Editor {
                 Ok(_) => {
                     ui.overlay = Overlay::None;
                     ui.kit = self.shared.kit();
-                    ui.note_mode = NoteMode::default_for(&ui.kit);
                     ui.profiles = list_profiles(&self.shared);
                     if ui.view == View::Stats {
                         self.load_stats(ui);
@@ -1040,50 +996,45 @@ impl Editor {
         ui.regions.push((r, Action::CloseOverlay));
     }
 
-    /// Bars in `area`, with hover tips. `labels` gives each bar's tooltip title.
-    fn bars(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, area: Rect, values: &[u64], tip: &dyn Fn(usize) -> String) {
-        self.bars_with(c, ui, area, values, &|i| (tip(i), commas(values[i])));
+    /// A heatmap: rows of cells (the top row first), brighter for more. `tip` gives a cell's tooltip
+    /// title and value, from its row and column.
+    fn heat(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, area: Rect, rows: &[&[u64]], tip: &dyn Fn(usize, usize) -> (String, String)) {
+        let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+        let max = rows.iter().flat_map(|r| r.iter()).copied().max().unwrap_or(0).max(1) as f32;
+        let (sw, sh) = (area.w / cols as f32, area.h / rows.len().max(1) as f32);
+        let gap = |slot: f32| if slot >= 6.0 { 2.0 } else if slot >= 3.0 { 1.0 } else { 0.0 };
+        let (cw, ch) = (sw - gap(sw), sh - gap(sh));
+        let radius = (cw.min(ch) / 4.0).min(2.0);
+        let mut empty = Path::new();
+        for (row, cells) in rows.iter().enumerate() {
+            for (col, &n) in cells.iter().enumerate() {
+                let slot = Rect::new(area.x + col as f32 * sw, area.y + row as f32 * sh, sw, sh);
+                if n == 0 {
+                    empty.rounded_rect(slot.x, slot.y, cw, ch, radius);
+                } else {
+                    let mut p = Path::new();
+                    p.rounded_rect(slot.x, slot.y, cw, ch, radius);
+                    let alpha = 50.0 + 205.0 * (n as f32 / max).sqrt();
+                    c.fill_path(&p, &theme::gradient(area.x, area.y, area.x + area.w, area.y + area.h, alpha as u8));
+                }
+                if slot.contains(ui.mouse) && matches!(ui.overlay, Overlay::None) {
+                    let mut p = Path::new();
+                    p.rounded_rect(slot.x, slot.y, cw, ch, radius);
+                    c.stroke_path(&p, &Paint::color(Color::rgba(255, 255, 255, 160)).with_line_width(1.0));
+                }
+                let (title, value) = tip(row, col);
+                ui.tips.push((slot, format!("{title}\n{value}")));
+            }
+        }
+        c.fill_path(&empty, &Paint::color(theme::hairline().with_alpha(14)));
     }
 
-    /// Bars in `area`; `tip` gives each bar's tooltip title and value.
-    fn bars_with(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, area: Rect, values: &[u64], tip: &dyn Fn(usize) -> (String, String)) {
-        let n = values.len().max(1);
-        let max = values.iter().copied().max().unwrap_or(0).max(1) as f32;
-        let slot = area.w / n as f32;
-        let gap = if slot >= 6.0 { (slot * 0.18).clamp(1.0, 6.0) } else if slot >= 3.0 { 1.0 } else { 0.0 };
-        let hovered = if area.contains(ui.mouse) && matches!(ui.overlay, Overlay::None) {
-            Some((((ui.mouse.0 - area.x) / slot) as usize).min(n - 1))
-        } else {
-            None
-        };
-        // Wide slots get a narrower bar, centred.
-        let bar_w = (slot - gap).clamp(0.6, 44.0);
-        let inset = (slot - bar_w) / 2.0;
-        let mut path = Path::new();
-        for (i, &v) in values.iter().enumerate() {
-            if v == 0 {
-                continue;
-            }
-            let bh = (v as f32 / max * area.h).max(1.0);
-            path.rect(area.x + i as f32 * slot + inset, area.y + area.h - bh, bar_w, bh);
-        }
-        let bar_paint = theme::gradient(area.x, area.y, area.x + area.w, area.y + area.h, 210);
-        c.fill_path(&path, &bar_paint);
-        if let Some(i) = hovered {
-            let v = values[i];
-            let bh = (v as f32 / max * area.h).max(if v > 0 { 1.0 } else { 0.0 });
-            let mut col = Path::new();
-            col.rect(area.x + i as f32 * slot, area.y, slot.max(1.0), area.h);
-            c.fill_path(&col, &Paint::color(theme::hover_fill()));
-            if v > 0 {
-                let mut p = Path::new();
-                p.rect(area.x + i as f32 * slot + inset, area.y + area.h - bh, bar_w.max(1.0), bh);
-                c.fill_path(&p, &Paint::color(Color::rgba(255, 255, 255, 70)));
-            }
-        }
-        for i in 0..n.min(values.len()) {
-            let (title, value) = tip(i);
-            ui.tips.push((Rect::new(area.x + i as f32 * slot, area.y, slot, area.h), format!("{title}\n{value}")));
+    /// When a trend's buckets were, under it: about six labels, evenly spread.
+    fn trend_axis(&self, c: &mut Canvas<OpenGl>, area: Rect, stats: &Stats) {
+        let n = stats.counts.len();
+        let slot = area.w / n.max(1) as f32;
+        for i in (0..n).step_by(n.div_ceil(6).max(1)) {
+            self.text(c, area.x + (i as f32 + 0.5) * slot, area.y + area.h + 11.0, &stats.axis_label(i), 10.0, theme::faint(), Align::Center);
         }
     }
 
@@ -1117,13 +1068,12 @@ impl Editor {
         // Top bar: back, profile, pages.
         self.top_bar(c, ui);
         let kit_page = if ui.kit.is_drums() { "Kit" } else { "Keys" };
-        let pages = [(Page::Overview, "Overview"), (Page::Rhythm, "Rhythm"), (Page::Kit, kit_page), (Page::Habits, "Habits"), (Page::Review, "Review")];
         let audio = ui.kit.is_audio();
         let mut x = w - 16.0;
-        for (page, name) in pages.iter().rev().filter(|(p, _)| !audio || matches!(p, Page::Overview | Page::Habits)) {
-            let bw = if *page == Page::Overview { 76.0 } else { 64.0 };
-            x -= bw;
-            self.button(c, ui, Rect::new(x, 12.0, bw, 32.0), name, ui.page == *page, Action::Page(*page));
+        // An audio profile only has the history page, so it needs no tabs.
+        for (page, name) in [(Page::Kit, kit_page), (Page::Rhythm, "Rhythm"), (Page::History, "History")].into_iter().filter(|_| !audio) {
+            x -= 68.0;
+            self.button(c, ui, Rect::new(x, 12.0, 68.0, 32.0), name, ui.page == page, Action::Page(page));
         }
         Self::hline(c, 16.0, w - 16.0, 52.0, theme::hairline());
 
@@ -1178,12 +1128,10 @@ impl Editor {
         c.set_global_alpha(loading_alpha);
         if let Some(stats) = ui.stats.take() {
             match ui.page {
-                Page::Overview => self.draw_overview(c, ui, &stats),
+                Page::History => self.draw_history(c, ui, &stats),
                 Page::Rhythm => self.draw_rhythm(c, ui, &stats),
                 Page::Kit if ui.kit.is_drums() => self.draw_kit_stats(c, ui, &stats),
                 Page::Kit => self.draw_keys_stats(c, ui, &stats),
-                Page::Habits => self.draw_habits(c, ui, &stats),
-                Page::Review => self.draw_review(c, ui, &stats),
             }
             ui.stats = Some(stats);
         }
@@ -1211,155 +1159,8 @@ impl Editor {
         }
     }
 
-    fn draw_overview(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, stats: &Stats) {
-        let w = self.w();
-        let q = ui.query;
-        let audio = ui.kit.is_audio();
-        // Time played, pace and averages.
-        if stats.total > 0 {
-            let parts = if audio { audio_summary(stats) } else { summary(stats) };
-            self.parts_line(c, ui, 16.0, 106.0, w - 16.0, parts);
-        }
-
-        // Bucket size on the left, what the timeline shows on the right.
-        let buckets = q.span.buckets();
-        let mut bx = 16.0;
-        if buckets.len() > 1 {
-            self.label(c, bx, 134.0, "by", theme::faint(), Align::Left);
-            bx += 24.0;
-            for b in buckets {
-                let r = Rect::new(bx, 122.0, 58.0, 24.0);
-                self.small_toggle(c, ui, r, b.label(), q.bucket == *b, Action::Bucket(*b));
-                bx += 60.0;
-            }
-        }
-        let modes = [
-            (ChartMode::Notes, "Notes", 52.0),
-            (ChartMode::Time, "Time", 46.0),
-            (ChartMode::Velocity, "Velocity", 66.0),
-            (ChartMode::Tempo, "Tempo", 54.0),
-            (ChartMode::Timing, "Timing", 56.0),
-        ];
-        let mut mx = w - 16.0;
-        // An audio profile's timeline only shows time.
-        for (mode, name, mw) in modes.iter().rev().filter(|_| !audio) {
-            mx -= mw;
-            self.small_toggle(c, ui, Rect::new(mx, 122.0, *mw, 24.0), name, ui.chart_mode == *mode, Action::ChartMode(*mode));
-            mx -= 2.0;
-        }
-
-        // Timeline.
-        let ey = self.extra().1;
-        // Audio profiles have no notes or velocities: the timeline takes the whole page.
-        let chart_h = if audio { 264.0 + ey } else { 104.0 + ey * 0.4 };
-        let chart = Rect::new(60.0, 156.0, w - 76.0, chart_h);
-        Self::hline(c, chart.x, chart.x + chart.w, chart.y + chart.h, theme::hairline());
-        Self::hline(c, chart.x, chart.x + chart.w, chart.y, theme::hairline().with_alpha(10));
-        Self::hline(c, chart.x, chart.x + chart.w, chart.y + chart.h / 2.0, theme::hairline().with_alpha(10));
-        let n = stats.counts.len();
-        match ui.chart_mode {
-            _ if audio => {
-                let max = stats.counts.iter().copied().max().unwrap_or(0);
-                let axis = |v: u64| if max < 120 { format!("{v}s") } else { theme::short_duration(v as f64 / 60.0) };
-                if max > 0 {
-                    self.text(c, chart.x - 8.0, chart.y, &axis(max), 11.0, theme::faint(), Align::Right);
-                    self.text(c, chart.x - 8.0, chart.y + chart.h / 2.0, &axis(max / 2), 11.0, theme::faint(), Align::Right);
-                }
-                self.text(c, chart.x - 8.0, chart.y + chart.h, "0", 11.0, theme::faint(), Align::Right);
-                self.bars_with(c, ui, chart, &stats.counts, &|i| {
-                    let value = match stats.counts[i] {
-                        0 => "Not played".to_string(),
-                        n => format!("{} played", seconds_text(n)),
-                    };
-                    (stats.bucket_label(i), value)
-                });
-            }
-            ChartMode::Notes | ChartMode::Time => {
-                let time = ui.chart_mode == ChartMode::Time;
-                // In time mode the bars are seconds of (estimated) playing.
-                let values: Vec<u64> = if time {
-                    stats.played.iter().map(|&m| (m * 60.0).round() as u64).collect()
-                } else {
-                    stats.counts.clone()
-                };
-                let max = values.iter().copied().max().unwrap_or(0);
-                let axis = |v: u64| if time { theme::short_duration(v as f64 / 60.0) } else { theme::short(v) };
-                if max > 0 {
-                    self.text(c, chart.x - 8.0, chart.y, &axis(max), 11.0, theme::faint(), Align::Right);
-                    self.text(c, chart.x - 8.0, chart.y + chart.h / 2.0, &axis(max / 2), 11.0, theme::faint(), Align::Right);
-                }
-                self.text(c, chart.x - 8.0, chart.y + chart.h, "0", 11.0, theme::faint(), Align::Right);
-                self.bars_with(c, ui, chart, &values, &|i| {
-                    let s = stats;
-                    let played = played_text(s.played[i], s.logged[i], s.pace.is_some(), s.query.bucket == Bucket::Minute);
-                    let value = match (time, s.counts[i]) {
-                        (_, 0) => "Not played".to_string(),
-                        (true, _) => played,
-                        (false, n) if s.query.bucket == Bucket::Minute => format!("{} notes", commas(n)),
-                        (false, n) => format!("{} notes · {} · up to {} a minute", commas(n), played, commas(s.peak[i])),
-                    };
-                    (s.bucket_label(i), value)
-                });
-            }
-            ChartMode::Velocity => {
-                let values: Vec<Option<f64>> = stats.bucket_vels.iter().map(stats::average_velocity).collect();
-                self.series(c, ui, chart, &values, Some((0.0, 127.0)), &|v| format!("{v:.0}"), &|i| {
-                    let v = &stats.bucket_vels[i];
-                    let value = match (stats::average_velocity(v), stats::quantile(v, 0.1), stats::quantile(v, 0.9)) {
-                        (Some(a), Some(lo), Some(hi)) => format!("average {a:.0} · most between {lo} and {hi}"),
-                        _ => "Not played".to_string(),
-                    };
-                    (stats.bucket_label(i), value)
-                });
-            }
-            ChartMode::Tempo => {
-                let values: Vec<Option<f64>> = stats.bucket_tempo.iter().map(|t| stats::summarize(t).map(|s| s.median)).collect();
-                self.series(c, ui, chart, &values, None, &|v| format!("{v:.0}"), &|i| {
-                    let value = match stats::summarize(&stats.bucket_tempo[i]) {
-                        Some(s) => format!("{:.0} BPM (median) · most {:.0}", s.median, s.mode),
-                        None if stats.counts[i] > 0 => "No steady tempo".to_string(),
-                        None => "Not played".to_string(),
-                    };
-                    (stats.bucket_label(i), value)
-                });
-            }
-            ChartMode::Timing => {
-                let values: Vec<Option<f64>> = stats.bucket_timing.iter().map(|&(n, sum)| (n > 0).then(|| sum as f64 / n as f64 / 10.0)).collect();
-                self.series(c, ui, chart, &values, None, &|v| format!("{v:.1} ms"), &|i| {
-                    let (n, sum) = stats.bucket_timing[i];
-                    let value = if n > 0 {
-                        format!("{:.1} ms from the grid, on average ({} notes)", sum as f64 / n as f64 / 10.0, commas(n as u64))
-                    } else if stats.counts[i] > 0 {
-                        "No steady rhythm to measure".to_string()
-                    } else {
-                        "Not played".to_string()
-                    };
-                    (stats.bucket_label(i), value)
-                });
-            }
-        }
-        // Axis labels: about six, evenly spread.
-        let step = (n as f32 / 6.0).ceil().max(1.0) as usize;
-        let slot = chart.w / n.max(1) as f32;
-        for i in (0..n).step_by(step) {
-            self.text(c, chart.x + i as f32 * slot + slot / 2.0, chart.y + chart.h + 14.0, &stats.axis_label(i), 11.0, theme::faint(), Align::Center);
-        }
-        if stats.total == 0 && !ui.loading {
-            let s = if audio { "Nothing played in this range" } else { "No notes in this range" };
-            self.text(c, chart.x + chart.w / 2.0, chart.y + chart.h / 2.0, s, 14.0, theme::dim(), Align::Center);
-        }
-        if audio {
-            return;
-        }
-
-        let (lw, rx, rw) = self.columns(470.0, 500.0);
-        let y = 292.0 + ey * 0.4;
-        self.draw_notes(c, ui, stats, Rect::new(16.0, y, lw, 144.0 + ey * 0.6));
-        self.draw_velocity(c, ui, stats, Rect::new(rx, y, rw, 144.0 + ey * 0.6));
-    }
-
     /// Values per bucket as dots joined by a line (gaps where there's no value), on a scale fitted
-    /// to them (or `fixed`). `tip` gives each bucket's tooltip title and value.
+    /// to them. `tip` gives each bucket's tooltip title and value.
     #[allow(clippy::too_many_arguments)]
     fn series(
         &self,
@@ -1367,7 +1168,6 @@ impl Editor {
         ui: &mut Ui,
         area: Rect,
         values: &[Option<f64>],
-        fixed: Option<(f64, f64)>,
         axis: &dyn Fn(f64) -> String,
         tip: &dyn Fn(usize) -> (String, String),
     ) {
@@ -1391,12 +1191,10 @@ impl Editor {
         if present.is_empty() {
             return;
         }
-        let (lo, hi) = fixed.unwrap_or_else(|| {
-            let lo = present.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = present.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let pad = ((hi - lo) * 0.15).max(hi.abs() * 0.05).max(1.0);
-            ((lo - pad).max(0.0), hi + pad)
-        });
+        let lo = present.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = present.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let pad = ((hi - lo) * 0.15).max(hi.abs() * 0.05).max(1.0);
+        let (lo, hi) = ((lo - pad).max(0.0), hi + pad);
         let y_of = |v: f64| area.y + area.h - ((v - lo) / (hi - lo).max(1e-9)) as f32 * area.h;
         self.text(c, area.x - 8.0, area.y, &axis(hi), 11.0, theme::faint(), Align::Right);
         self.text(c, area.x - 8.0, area.y + area.h / 2.0, &axis((lo + hi) / 2.0), 11.0, theme::faint(), Align::Right);
@@ -1431,65 +1229,6 @@ impl Editor {
         }
     }
 
-    fn draw_notes(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, stats: &Stats, panel: Rect) {
-        Self::rounded(c, panel, 6.0, Some(theme::panel_fill()), Some(Paint::color(theme::hairline())));
-        self.label(c, panel.x + 14.0, panel.y + 18.0, "Notes", theme::dim(), Align::Left);
-        let pc = stats::pitch_classes(&stats.notes);
-        let scale = if ui.note_mode == NoteMode::Drums { None } else { stats::likely_scale(&pc) };
-        if let Some(scale) = scale {
-            let paint = theme::gradient(panel.x + 70.0, 0.0, panel.x + 300.0, 0.0, 255)
-                .with_font(&[self.font])
-                .with_font_size(13.0)
-                .with_font_weight(300.0)
-                .with_text_baseline(Baseline::Middle);
-            let _ = c.fill_text(panel.x + 70.0, panel.y + 18.0, format!("mostly {scale}"), &paint);
-        }
-        let mode = ui.note_mode;
-        let r3 = Rect::new(panel.x + panel.w - 60.0, panel.y + 6.0, 50.0, 24.0);
-        let r2 = Rect::new(r3.x - 66.0, panel.y + 6.0, 64.0, 24.0);
-        let r1 = Rect::new(r2.x - 86.0, panel.y + 6.0, 84.0, 24.0);
-        self.small_toggle(c, ui, r1, "Pitch class", mode == NoteMode::PitchClass, Action::NoteMode(NoteMode::PitchClass));
-        self.small_toggle(c, ui, r2, "All notes", mode == NoteMode::All, Action::NoteMode(NoteMode::All));
-        self.small_toggle(c, ui, r3, "Drums", mode == NoteMode::Drums, Action::NoteMode(NoteMode::Drums));
-
-        let area = Rect::new(panel.x + 14.0, panel.y + 40.0, panel.w - 28.0, panel.h - 66.0);
-        if mode == NoteMode::Drums {
-            self.draw_drum_bars(c, ui, &stats.notes, area);
-        } else if mode == NoteMode::All {
-            let lo = stats.notes.iter().position(|&n| n > 0).unwrap_or(36) as u8;
-            let hi = stats.notes.iter().rposition(|&n| n > 0).unwrap_or(72) as u8;
-            let (mut lo, mut hi) = (lo, hi.max(lo));
-            while hi - lo < 23 {
-                lo = lo.saturating_sub(1);
-                hi = (hi + 1).min(127);
-                if lo == 0 && hi == 127 {
-                    break;
-                }
-            }
-            let values: Vec<u64> = (lo..=hi).map(|n| stats.notes[n as usize]).collect();
-            let kit = ui.kit.clone();
-            self.bars(c, ui, area, &values, &|i| {
-                let note = lo + i as u8;
-                match kit.name(note).or_else(|| stats::gm_drum_name(note)) {
-                    Some(d) => format!("{} · {} · {}", note, stats::note_name(note), d),
-                    None => format!("{} · {}", note, stats::note_name(note)),
-                }
-            });
-            let slot = area.w / values.len() as f32;
-            for (i, n) in (lo..=hi).enumerate() {
-                if n % 12 == 0 {
-                    self.text(c, area.x + i as f32 * slot + slot / 2.0, area.y + area.h + 13.0, &stats::note_name(n), 10.5, theme::faint(), Align::Center);
-                }
-            }
-        } else {
-            self.bars(c, ui, area, &pc, &|i| stats::NOTE_NAMES[i].to_string());
-            let slot = area.w / 12.0;
-            for (i, name) in stats::NOTE_NAMES.iter().enumerate() {
-                self.text(c, area.x + i as f32 * slot + slot / 2.0, area.y + area.h + 13.0, name, 11.0, theme::faint(), Align::Center);
-            }
-        }
-    }
-
     fn small_toggle(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, r: Rect, s: &str, selected: bool, action: Action) {
         let hovered = r.contains(ui.mouse) && matches!(ui.overlay, Overlay::None);
         if hovered {
@@ -1503,23 +1242,6 @@ impl Editor {
             c.fill_path(&p, &theme::window_gradient(255));
         }
         ui.regions.push((r, action));
-    }
-
-    fn draw_velocity(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, stats: &Stats, panel: Rect) {
-        Self::rounded(c, panel, 6.0, Some(theme::panel_fill()), Some(Paint::color(theme::hairline())));
-        self.label(c, panel.x + 14.0, panel.y + 18.0, "Velocity", theme::dim(), Align::Left);
-        let count: u64 = stats.vels.iter().sum();
-        if count > 0 {
-            let avg = stats.vels.iter().enumerate().map(|(v, &n)| v as u64 * n).sum::<u64>() as f64 / count as f64;
-            self.text(c, panel.x + panel.w - 14.0, panel.y + 18.0, &format!("average {:.0}", avg), 12.5, theme::dim(), Align::Right);
-        }
-        let area = Rect::new(panel.x + 14.0, panel.y + 40.0, panel.w - 28.0, panel.h - 66.0);
-        let values: Vec<u64> = stats.vels[1..].to_vec();
-        self.bars(c, ui, area, &values, &|i| format!("Velocity {}", i + 1));
-        for (v, align) in [(1usize, Align::Left), (64, Align::Center), (127, Align::Right)] {
-            let x = area.x + (v - 1) as f32 / 126.0 * area.w;
-            self.text(c, x, area.y + area.h + 13.0, &v.to_string(), 10.5, theme::faint(), align);
-        }
     }
 
     fn render(&self) -> Result<(), HandlerError> {
@@ -1544,14 +1266,12 @@ impl Editor {
         }
         ui.snapshot = self.shared.snapshot();
         ui.kit = self.shared.kit();
-        // An audio profile has no drums view and only the overview and habits pages.
+        // An audio profile has no drums view and only the history page.
         if ui.kit.is_audio() {
             if ui.view == View::Kit {
                 ui.view = View::Counter;
             }
-            if !matches!(ui.page, Page::Overview | Page::Habits) {
-                ui.page = Page::Overview;
-            }
+            ui.page = Page::History;
         }
         // A new celebration sparkles (a busier minute than the last busiest doesn't again).
         let kind = |c: &Option<Cheer>| match c {
@@ -1796,56 +1516,6 @@ impl WindowHandler for Editor {
     }
 }
 
-/// The time played in a bucket, for its tooltip: "about 35 min · 41 logged", or in seconds for a
-/// minute. Without a pace the logged minutes are all there is.
-fn played_text(played: f64, logged: u32, estimated: bool, minute: bool) -> String {
-    if minute {
-        return if estimated { format!("about {:.0} s", played * 60.0) } else { "played".to_string() };
-    }
-    if !estimated {
-        return format!("{} played", theme::duration(logged as f64));
-    }
-    format!("about {} · {} logged", theme::duration(played), theme::duration(logged as f64))
-}
-
-/// The line under the range, in parts: time played, notes a minute (average and most), and averages
-/// per bucket. Each part has an optional tooltip (title, value).
-fn summary(s: &Stats) -> Vec<(String, Option<(String, String)>)> {
-    let mut parts = Vec::new();
-    if s.pace.is_some() {
-        parts.push((
-            format!("About {} played", theme::duration(s.played_total)),
-            Some((
-                format!("{} logged; part-played minutes count in part", theme::duration(s.logged_total as f64)),
-                format!("a full minute is {}+ notes", commas(s.pace.unwrap_or(0.0).round() as u64)),
-            )),
-        ));
-    } else {
-        parts.push((format!("{} played", theme::duration(s.played_total)), None));
-    }
-    if let Some(rate) = s.per_minute() {
-        let most = s.busiest.map(|(_, n)| n).unwrap_or(0);
-        let tip = s.busiest_label().map(|when| (format!("Busiest minute: {when}"), format!("{} notes", commas(most))));
-        parts.push((format!("{} notes a minute, {} at most", commas(rate.round() as u64), commas(most)), tip));
-    }
-    let per = match s.query.bucket {
-        Bucket::Minute => None,
-        Bucket::Hour => Some("an hour"),
-        Bucket::Day => Some("a day"),
-        Bucket::Week => Some("a week"),
-        Bucket::Month => Some("a month"),
-        Bucket::Year => Some("a year"),
-    };
-    if let Some(per) = per.filter(|_| s.elapsed > 1) {
-        let n = s.elapsed as f64;
-        parts.push((
-            format!("{} notes and {} {per}", commas((s.total as f64 / n).round() as u64), theme::duration(s.played_total / n)),
-            Some((format!("On average, over the {} so far", plural(s)), "including the ones you didn't play".to_string())),
-        ));
-    }
-    parts
-}
-
 /// The profiles, and whether each is an audio profile.
 fn list_profiles(shared: &Shared) -> Vec<(String, bool)> {
     let store = shared.store();
@@ -1863,40 +1533,6 @@ pub fn clock(seconds: u64) -> String {
 /// Seconds as "45 s" under a minute, else as a duration ("3 h 05 min").
 pub fn seconds_text(seconds: u64) -> String {
     if seconds < 60 { format!("{seconds} s") } else { theme::duration(seconds as f64 / 60.0) }
-}
-
-/// An audio profile's line under the range: time played, sessions, and the average per bucket.
-fn audio_summary(s: &Stats) -> Vec<(String, Option<(String, String)>)> {
-    let mut parts = vec![(format!("{} played", seconds_text(s.total)), None)];
-    let n = s.sessions.len();
-    if n > 0 {
-        let longest = s.sessions.iter().map(|x| x.hits).max().unwrap_or(0);
-        parts.push((
-            format!("{n} session{}, the longest {}", if n == 1 { "" } else { "s" }, seconds_text(longest)),
-            Some(("A session ends after".to_string(), format!("{} minutes without playing", stats::SESSION_GAP))),
-        ));
-    }
-    let per = match s.query.bucket {
-        Bucket::Minute => None,
-        Bucket::Hour => Some("an hour"),
-        Bucket::Day => Some("a day"),
-        Bucket::Week => Some("a week"),
-        Bucket::Month => Some("a month"),
-        Bucket::Year => Some("a year"),
-    };
-    if let Some(per) = per.filter(|_| s.elapsed > 1) {
-        parts.push((
-            format!("{} {per}", seconds_text((s.total as f64 / s.elapsed as f64).round() as u64)),
-            Some((format!("On average, over the {} so far", plural(s)), "including the ones you didn't play".to_string())),
-        ));
-    }
-    parts
-}
-
-/// "5 days", "1 week": how many buckets have started.
-fn plural(s: &Stats) -> String {
-    let unit = s.query.bucket.label().to_lowercase();
-    if s.elapsed == 1 { format!("1 {unit}") } else { format!("{} {unit}s", s.elapsed) }
 }
 
 /// Fits the 800 × 450 layout into a `w` × `h` window: (scale, layout width, layout height). The

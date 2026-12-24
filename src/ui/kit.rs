@@ -320,22 +320,4 @@ impl Editor {
         c.fill_path(&p, &Paint::color(Color::rgba(0, 0, 0, 150)));
         ui.regions.push((Rect::new(0.0, 0.0, w, h), Action::None));
     }
-
-    /// Bars per named drum for the stats view's notes panel.
-    pub(super) fn draw_drum_bars(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, notes: &[u64; 128], area: Rect) {
-        let counts = ui.kit.drum_counts(notes);
-        if ui.kit.names.is_empty() {
-            self.text(c, area.x + area.w / 2.0, area.y + area.h / 2.0 - 8.0, "No drums named yet", 14.0, theme::dim(), Align::Center);
-            self.text(c, area.x + area.w / 2.0, area.y + area.h / 2.0 + 14.0, "Name them under Drums, on the counter screen", 12.0, theme::faint().with_alpha(110), Align::Center);
-            return;
-        }
-        let values: Vec<u64> = counts.iter().map(|(_, n)| *n).collect();
-        let labels: Vec<String> = counts.iter().map(|(s, _)| s.clone()).collect();
-        self.bars(c, ui, area, &values, &|i| labels[i].clone());
-        let slot = area.w / values.len().max(1) as f32;
-        for (i, name) in labels.iter().enumerate() {
-            let s = self.fit(c, name, 10.5, slot - 2.0);
-            self.text(c, area.x + i as f32 * slot + slot / 2.0, area.y + area.h + 13.0, &s, 10.5, theme::faint(), Align::Center);
-        }
-    }
 }

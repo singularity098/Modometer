@@ -84,25 +84,6 @@ pub fn duration(minutes: f64) -> String {
     }
 }
 
-/// Minutes as "45m", "3h 05", "120h" for axis labels.
-pub fn short_duration(minutes: f64) -> String {
-    let m = minutes.round() as u64;
-    match m {
-        0..=59 => format!("{m}m"),
-        60..=599 => format!("{}h {:02}", m / 60, m % 60),
-        _ => format!("{}h", short((minutes / 60.0).round() as u64)),
-    }
-}
-
-/// 1234 -> "1.2k" for axis labels.
-pub fn short(n: u64) -> String {
-    match n {
-        0..=9_999 => commas(n),
-        10_000..=999_999 => format!("{:.0}k", n as f64 / 1e3),
-        _ => format!("{:.1}M", n as f64 / 1e6),
-    }
-}
-
 pub trait WithAlpha {
     fn with_alpha(self, alpha: u8) -> Color;
 }
@@ -131,7 +112,5 @@ mod tests {
         assert_eq!(super::duration(45.4), "45 min");
         assert_eq!(super::duration(185.0), "3 h 05 min");
         assert_eq!(super::duration(123_456.0), "2,058 h");
-        assert_eq!(super::short_duration(185.0), "3h 05");
-        assert_eq!(super::short_duration(1200.0), "20h");
     }
 }

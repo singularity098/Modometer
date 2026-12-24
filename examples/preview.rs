@@ -6,10 +6,8 @@
 //! ```text
 //! cargo run --example preview                       # counter view, fake playing
 //! cargo run --example preview -- --stats            # stats view
-//! cargo run --example preview -- --stats --page rhythm   # a stats page: overview, rhythm, kit,
-//!                                                        # habits or review
-//! cargo run --example preview -- --stats --chart tempo  # the timeline: notes, time, velocity,
-//!                                                        # tempo or timing
+//! cargo run --example preview -- --page rhythm      # a stats page: history, rhythm or kit
+//! cargo run --example preview -- --span year        # the stats' range: day, week, month, year, all
 //! cargo run --example preview -- --profile Drums    # start on the drum kit profile
 //! cargo run --example preview -- --kit              # drums view
 //! cargo run --example preview -- --profile Bass     # an audio profile (time played)
@@ -161,7 +159,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let screenshot = arg("--screenshot").map(Into::into);
-    let start_in_stats = args.iter().any(|a| a == "--stats") || arg("--page").is_some() || arg("--chart").is_some();
+    let start_in_stats = args.iter().any(|a| a == "--stats") || arg("--page").is_some() || arg("--span").is_some();
     let start_in_kit = args.iter().any(|a| a == "--kit");
     let start_in_about = args.iter().any(|a| a == "--about");
     let root = std::env::var_os("MODOMETER_DATA_DIR")
@@ -228,7 +226,7 @@ fn main() {
         });
     }
 
-    let options = Options { screenshot, start_in_stats, start_in_kit, start_in_about, page: arg("--page"), chart: arg("--chart") };
+    let options = Options { screenshot, start_in_stats, start_in_kit, start_in_about, page: arg("--page"), span: arg("--span") };
     let (w, h) = arg("--size")
         .and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
         .unwrap_or((800, 450));

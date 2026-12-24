@@ -17,7 +17,6 @@ use crate::store::{self, Detail, MinuteCounts, Month, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Span {
-    Hour,
     Day,
     Week,
     Month,
@@ -27,21 +26,17 @@ pub enum Span {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Bucket {
-    Minute,
     Hour,
     Day,
     Week,
     Month,
-    Year,
 }
 
-pub const SPANS: [Span; 6] = [Span::Hour, Span::Day, Span::Week, Span::Month, Span::Year, Span::All];
-pub const BUCKETS: [Bucket; 6] = [Bucket::Minute, Bucket::Hour, Bucket::Day, Bucket::Week, Bucket::Month, Bucket::Year];
+pub const SPANS: [Span; 5] = [Span::Day, Span::Week, Span::Month, Span::Year, Span::All];
 
 impl Span {
     pub fn label(self) -> &'static str {
         match self {
-            Span::Hour => "Hour",
             Span::Day => "Day",
             Span::Week => "Week",
             Span::Month => "Month",
@@ -50,37 +45,13 @@ impl Span {
         }
     }
 
-    /// The bucket sizes that make sense for this span (not too few bars, not thousands).
-    pub fn buckets(self) -> &'static [Bucket] {
+    /// The steps a trend over this span is drawn in: enough to see a trend, few enough to read.
+    pub fn bucket(self) -> Bucket {
         match self {
-            Span::Hour => &[Bucket::Minute],
-            Span::Day => &[Bucket::Minute, Bucket::Hour],
-            Span::Week => &[Bucket::Hour, Bucket::Day],
-            Span::Month => &[Bucket::Day, Bucket::Week],
-            Span::Year => &[Bucket::Day, Bucket::Week, Bucket::Month],
-            Span::All => &[Bucket::Day, Bucket::Week, Bucket::Month, Bucket::Year],
-        }
-    }
-
-    pub fn default_bucket(self) -> Bucket {
-        match self {
-            Span::Hour => Bucket::Minute,
             Span::Day => Bucket::Hour,
             Span::Week | Span::Month => Bucket::Day,
-            Span::Year | Span::All => Bucket::Month,
-        }
-    }
-}
-
-impl Bucket {
-    pub fn label(self) -> &'static str {
-        match self {
-            Bucket::Minute => "Minute",
-            Bucket::Hour => "Hour",
-            Bucket::Day => "Day",
-            Bucket::Week => "Week",
-            Bucket::Month => "Month",
-            Bucket::Year => "Year",
+            Span::Year => Bucket::Week,
+            Span::All => Bucket::Month,
         }
     }
 }
@@ -88,9 +59,56 @@ impl Bucket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Query {
     pub span: Span,
-    /// 0 = the current hour/day/week/..., -1 = the one before, and so on.
+    /// 0 = the current day/week/..., -1 = the one before, and so on.
     pub offset: i32,
-    pub bucket: Bucket,
+}
+
+/// The Monday of a day's week.
+pub fn monday_of(d: NaiveDate) -> NaiveDate {
+    d - Duration::days(d.weekday().num_days_from_monday() as i64)
+}
+
+impl Query {
+    /// The day, week, month or year with `date` in it.
+    pub fn containing(span: Span, date: NaiveDate, today: NaiveDate) -> Query {
+        let offset = match span {
+            Span::Day => (date - today).num_days() as i32,
+            Span::Week => (monday_of(date) - monday_of(today)).num_weeks() as i32,
+            Span::Month => (date.year() - today.year()) * 12 + date.month() as i32 - today.month() as i32,
+            Span::Year => date.year() - today.year(),
+            Span::All => 0,
+        };
+        Query { span, offset: offset.min(0) }
+    }
+
+    /// The first day and the one after the last; None for all time, which depends on the logs.
+    pub fn days(self, today: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+        let o = self.offset;
+        match self.span {
+            Span::Day => {
+                let d = today + Duration::days(o as i64);
+                Some((d, d + Duration::days(1)))
+            }
+            Span::Week => {
+                let monday = monday_of(today) + Duration::weeks(o as i64);
+                Some((monday, monday + Duration::days(7)))
+            }
+            Span::Month => {
+                let first = add_months(today.with_day(1).unwrap(), o);
+                Some((first, add_months(first, 1)))
+            }
+            Span::Year => {
+                let start = |y| NaiveDate::from_ymd_opt(y, 1, 1).unwrap();
+                Some((start(today.year() + o), start(today.year() + o + 1)))
+            }
+            Span::All => None,
+        }
+    }
+
+    /// The last day in the range that isn't in the future.
+    pub fn last_day(self, today: NaiveDate) -> NaiveDate {
+        self.days(today).map_or(today, |(_, end)| (end - Duration::days(1)).min(today))
+    }
 }
 
 pub struct Stats {
@@ -99,33 +117,30 @@ pub struct Stats {
     /// Bucket start times (local), and one past the last bucket's end.
     pub edges: Vec<NaiveDateTime>,
     pub counts: Vec<u64>,
-    /// Minutes with hits, per bucket.
-    pub logged: Vec<u32>,
-    /// Estimated minutes of playing, per bucket (see [`pace`]).
-    pub played: Vec<f64>,
-    /// The most hits in one minute, per bucket.
-    pub peak: Vec<u64>,
     /// The busiest minute in the range: (unix minute, hits).
     pub busiest: Option<(i64, u64)>,
     pub notes: [u64; 128],
     pub vels: [u64; 128],
     pub total: u64,
+    /// Minutes with hits.
     pub logged_total: u64,
+    /// Estimated minutes of playing (see [`pace`]).
     pub played_total: f64,
     /// The pace the estimate used: hits that make a full minute. None: too little history, and
     /// every logged minute counts as a full one.
     pub pace: Option<f64>,
-    /// Buckets that have started by now, for averages per bucket.
-    pub elapsed: usize,
     /// The analysis over the range, added up.
     pub detail: Detail,
-    /// Per bucket: velocities, the tempo you played at, and timing (hits measured, sum of their
-    /// distances from the grid in 0.1 ms).
+    /// Per bucket: velocities, the tempo you played at, the project's tempo, and timing (hits
+    /// measured, sum of their distances from the grid in 0.1 ms).
     pub bucket_vels: Vec<[u32; 128]>,
     pub bucket_tempo: Vec<BTreeMap<u16, u32>>,
+    pub bucket_host_tempo: Vec<BTreeMap<u16, u32>>,
     pub bucket_timing: Vec<(u32, u64)>,
     /// Hits per weekday (Monday first) and hour, local time.
     pub week_hours: [[u64; 24]; 7],
+    /// Hits per five minutes of the hour (:00 first) and hour, local time.
+    pub hour_slots: [[u64; 24]; 12],
     /// Hits per local day.
     pub days: BTreeMap<NaiveDate, u64>,
     /// Stretches of playing, oldest first.
@@ -150,21 +165,12 @@ pub const SESSION_GAP: i64 = 10;
 impl Stats {
     pub fn bucket_label(&self, i: usize) -> String {
         let t = self.edges[i];
-        match self.query.bucket {
-            Bucket::Minute => t.format("%a %-d %b, %H:%M").to_string(),
+        match self.query.span.bucket() {
             Bucket::Hour => t.format("%a %-d %b, %H:00").to_string(),
             Bucket::Day => t.format("%a %-d %b %Y").to_string(),
             Bucket::Week => format!("Week of {}", t.format("%-d %b %Y")),
             Bucket::Month => t.format("%B %Y").to_string(),
-            Bucket::Year => t.format("%Y").to_string(),
         }
-    }
-
-    /// The busiest minute's local time, e.g. "Tue 3 Nov, 20:14".
-    pub fn busiest_label(&self) -> Option<String> {
-        let (m, _) = self.busiest?;
-        let t = Local.timestamp_opt(m * 60, 0).single()?;
-        Some(t.format("%a %-d %b, %H:%M").to_string())
     }
 
     /// Hits per minute of playing over the range, if anything was played.
@@ -175,13 +181,11 @@ impl Stats {
     /// A short axis label for bucket `i`.
     pub fn axis_label(&self, i: usize) -> String {
         let t = self.edges[i];
-        match self.query.bucket {
-            Bucket::Minute => t.format("%H:%M").to_string(),
+        match self.query.span.bucket() {
             Bucket::Hour => t.format("%H:00").to_string(),
             Bucket::Day => t.format("%-d %b").to_string(),
             Bucket::Week => t.format("%-d %b").to_string(),
             Bucket::Month => t.format("%b %Y").to_string(),
-            Bucket::Year => t.format("%Y").to_string(),
         }
     }
 }
@@ -199,12 +203,10 @@ fn add_months(d: NaiveDate, months: i32) -> NaiveDate {
 fn next_edge(t: NaiveDateTime, bucket: Bucket) -> NaiveDateTime {
     let d = t.date();
     match bucket {
-        Bucket::Minute => t.with_second(0).unwrap() + Duration::minutes(1),
         Bucket::Hour => t.with_minute(0).unwrap().with_second(0).unwrap() + Duration::hours(1),
         Bucket::Day => midnight(d + Duration::days(1)),
-        Bucket::Week => midnight(d + Duration::days(7 - d.weekday().num_days_from_monday() as i64)),
+        Bucket::Week => midnight(monday_of(d) + Duration::days(7)),
         Bucket::Month => midnight(add_months(d.with_day(1).unwrap(), 1)),
-        Bucket::Year => midnight(NaiveDate::from_ymd_opt(d.year() + 1, 1, 1).unwrap()),
     }
 }
 
@@ -223,60 +225,35 @@ fn local_to_minute(t: NaiveDateTime) -> i64 {
 /// The local [start, end) of a query, and its title.
 pub fn range(q: Query, store: &Store, profile: &str, now: NaiveDateTime) -> (NaiveDateTime, NaiveDateTime, String) {
     let today = now.date();
-    let o = q.offset;
-    match q.span {
-        Span::Hour => {
-            let start = now.with_minute(0).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap()
-                + Duration::hours(o as i64);
-            let end = start + Duration::hours(1);
-            (start, end, format!("{} – {}", start.format("%a %-d %b %Y, %H:00"), end.format("%H:00")))
-        }
-        Span::Day => {
-            let d = today + Duration::days(o as i64);
-            (midnight(d), midnight(d + Duration::days(1)), d.format("%A %-d %B %Y").to_string())
-        }
-        Span::Week => {
-            let monday = today - Duration::days(today.weekday().num_days_from_monday() as i64) + Duration::weeks(o as i64);
-            let sunday = monday + Duration::days(6);
-            let title = if monday.year() != sunday.year() {
-                format!("{} – {}", monday.format("%-d %b %Y"), sunday.format("%-d %b %Y"))
-            } else if monday.month() != sunday.month() {
-                format!("{} – {}", monday.format("%-d %b"), sunday.format("%-d %b %Y"))
+    let Some((start, end)) = q.days(today) else {
+        let first = store
+            .months(profile)
+            .first()
+            .and_then(|m| {
+                // Logs are per UTC month; start at the local date of its first minute.
+                Local.timestamp_opt(m.start_minute() * 60, 0).single().map(|t| t.date_naive())
+            })
+            .unwrap_or(today)
+            .min(today);
+        return (midnight(first.with_day(1).unwrap()), next_edge(midnight(today), q.span.bucket()), "All time".to_string());
+    };
+    let title = match q.span {
+        Span::Day => start.format("%A %-d %B %Y").to_string(),
+        Span::Month => start.format("%B %Y").to_string(),
+        Span::Year => start.year().to_string(),
+        Span::Week | Span::All => {
+            let sunday = end - Duration::days(1);
+            let from = if start.year() != sunday.year() {
+                "%-d %b %Y"
+            } else if start.month() != sunday.month() {
+                "%-d %b"
             } else {
-                format!("{} – {}", monday.format("%-d"), sunday.format("%-d %b %Y"))
+                "%-d"
             };
-            (midnight(monday), midnight(monday + Duration::days(7)), title)
+            format!("{} – {}", start.format(from), sunday.format("%-d %b %Y"))
         }
-        Span::Month => {
-            let first = add_months(today.with_day(1).unwrap(), o);
-            (midnight(first), midnight(add_months(first, 1)), first.format("%B %Y").to_string())
-        }
-        Span::Year => {
-            let y = today.year() + o;
-            let start = NaiveDate::from_ymd_opt(y, 1, 1).unwrap();
-            (midnight(start), midnight(NaiveDate::from_ymd_opt(y + 1, 1, 1).unwrap()), y.to_string())
-        }
-        Span::All => {
-            let first = store
-                .months(profile)
-                .first()
-                .map(|m| {
-                    // Logs are per UTC month; start at the local date of its first minute.
-                    let t = Local.timestamp_opt(m.start_minute() * 60, 0).single().map(|t| t.naive_local());
-                    t.map(|t| t.date()).unwrap_or(today)
-                })
-                .unwrap_or(today)
-                .min(today);
-            let start = match q.bucket {
-                Bucket::Year => NaiveDate::from_ymd_opt(first.year(), 1, 1).unwrap(),
-                Bucket::Month => first.with_day(1).unwrap(),
-                Bucket::Week => first - Duration::days(first.weekday().num_days_from_monday() as i64),
-                _ => first,
-            };
-            let end = next_edge(midnight(today), q.bucket.max(Bucket::Day));
-            (midnight(start), end, "All time".to_string())
-        }
-    }
+    };
+    (midnight(start), midnight(end), title)
 }
 
 /// Calls `f(minute, total, line)` for every log line in [start_m, end_m), then for every unsaved
@@ -369,21 +346,17 @@ pub fn compute(store: &Store, profile: &str, q: Query, pending: &BTreeMap<i64, M
     let mut edges = vec![start];
     let mut t = start;
     while t < end && edges.len() < 20_000 {
-        t = next_edge(t, q.bucket).min(end);
+        t = next_edge(t, q.span.bucket()).min(end);
         edges.push(t);
     }
     let edge_minutes: Vec<i64> = edges.iter().map(|&t| local_to_minute(t)).collect();
     let (start_m, end_m) = (edge_minutes[0], *edge_minutes.last().unwrap());
     let n = edges.len() - 1;
-    let elapsed = edges[..n].partition_point(|&e| e <= now).max(1);
 
     let mut stats = Stats {
         query: q,
         title,
         counts: vec![0; n],
-        logged: vec![0; n],
-        played: vec![0.0; n],
-        peak: vec![0; n],
         busiest: None,
         edges,
         notes: [0; 128],
@@ -392,12 +365,13 @@ pub fn compute(store: &Store, profile: &str, q: Query, pending: &BTreeMap<i64, M
         logged_total: 0,
         played_total: 0.0,
         pace,
-        elapsed,
         detail: Detail::default(),
         bucket_vels: vec![[0; 128]; n],
         bucket_tempo: vec![BTreeMap::new(); n],
+        bucket_host_tempo: vec![BTreeMap::new(); n],
         bucket_timing: vec![(0, 0); n],
         week_hours: [[0; 24]; 7],
+        hour_slots: [[0; 24]; 12],
         days: BTreeMap::new(),
         sessions: Vec::new(),
     };
@@ -428,6 +402,9 @@ pub fn compute(store: &Store, profile: &str, q: Query, pending: &BTreeMap<i64, M
                 for (&bpm, &hits) in &c.detail.tempo {
                     *stats.bucket_tempo[i].entry(bpm).or_default() += hits;
                 }
+                for (&bpm, &hits) in &c.detail.host_tempo {
+                    *stats.bucket_host_tempo[i].entry(bpm).or_default() += hits;
+                }
                 let t = &mut stats.bucket_timing[i];
                 *t = (t.0 + c.detail.timing.0, t.1 + c.detail.timing.1);
             }
@@ -454,13 +431,7 @@ pub fn compute(store: &Store, profile: &str, q: Query, pending: &BTreeMap<i64, M
         if hits == 0 {
             continue; // analysis that finished after the minute's hits were saved
         }
-        let i = bucket_of(minute);
         let played = minute_played(hits, pace);
-        if let (Some(l), Some(p), Some(k)) = (stats.logged.get_mut(i), stats.played.get_mut(i), stats.peak.get_mut(i)) {
-            *l += 1;
-            *p += played;
-            *k = (*k).max(hits);
-        }
         if stats.busiest.is_none_or(|(_, b)| hits > b) {
             stats.busiest = Some((minute, hits));
         }
@@ -469,6 +440,7 @@ pub fn compute(store: &Store, profile: &str, q: Query, pending: &BTreeMap<i64, M
         if let Some(t) = Local.timestamp_opt(minute * 60, 0).single() {
             let t = t.naive_local();
             stats.week_hours[t.weekday().num_days_from_monday() as usize][t.hour() as usize] += hits;
+            stats.hour_slots[t.minute() as usize / 5][t.hour() as usize] += hits;
             *stats.days.entry(t.date()).or_default() += hits;
         }
         match stats.sessions.last_mut() {
@@ -523,15 +495,15 @@ pub fn summarize<K: Copy + Into<f64>>(hist: &BTreeMap<K, u32>) -> Option<Summary
 }
 
 /// The value at `q` (0..1) of a velocity histogram.
-pub fn quantile(vels: &[u32; 128], q: f64) -> Option<u8> {
-    let count: u64 = vels.iter().map(|&n| n as u64).sum();
+pub fn quantile<N: Copy + Into<u64>>(vels: &[N; 128], q: f64) -> Option<u8> {
+    let count: u64 = vels.iter().map(|&n| n.into()).sum();
     if count == 0 {
         return None;
     }
     let target = (q * count as f64).ceil().max(1.0) as u64;
     let mut acc = 0;
     for (v, &n) in vels.iter().enumerate() {
-        acc += n as u64;
+        acc += n.into();
         if acc >= target {
             return Some(v as u8);
         }
@@ -540,9 +512,9 @@ pub fn quantile(vels: &[u32; 128], q: f64) -> Option<u8> {
 }
 
 /// Average of a velocity histogram.
-pub fn average_velocity(vels: &[u32; 128]) -> Option<f64> {
-    let count: u64 = vels.iter().map(|&n| n as u64).sum();
-    (count > 0).then(|| vels.iter().enumerate().map(|(v, &n)| v as f64 * n as f64).sum::<f64>() / count as f64)
+pub fn average_velocity<N: Copy + Into<u64>>(vels: &[N; 128]) -> Option<f64> {
+    let count: u64 = vels.iter().map(|&n| n.into()).sum();
+    (count > 0).then(|| vels.iter().enumerate().map(|(v, &n)| v as u64 * n.into()).sum::<u64>() as f64 / count as f64)
 }
 
 // ---- Everything played: calendar, streaks, personal bests ----
@@ -551,6 +523,8 @@ pub fn average_velocity(vels: &[u32; 128]) -> Option<f64> {
 #[derive(Clone, Debug, Default)]
 pub struct History {
     pub days: BTreeMap<NaiveDate, u64>,
+    /// Estimated minutes of playing per day (see [`pace`]).
+    pub played: BTreeMap<NaiveDate, f64>,
     /// The busiest minute ever: (unix minute, hits).
     pub best_minute: Option<(i64, u64)>,
 }
@@ -569,7 +543,7 @@ impl Streak {
 }
 
 impl History {
-    pub fn compute(store: &Store, profile: &str, pending: &BTreeMap<i64, MinuteCounts>) -> History {
+    pub fn compute(store: &Store, profile: &str, pending: &BTreeMap<i64, MinuteCounts>, pace: Option<f64>) -> History {
         let mut minutes: BTreeMap<i64, u64> = BTreeMap::new();
         for month in store.months(profile) {
             store.scan_month(profile, month, false, |l| *minutes.entry(l.minute).or_default() += l.total);
@@ -582,7 +556,9 @@ impl History {
             if n == 0 {
                 continue;
             }
-            *h.days.entry(local_date(m)).or_default() += n;
+            let day = local_date(m);
+            *h.days.entry(day).or_default() += n;
+            *h.played.entry(day).or_default() += minute_played(n, pace);
             if h.best_minute.is_none_or(|(_, b)| n > b) {
                 h.best_minute = Some((m, n));
             }
@@ -616,13 +592,23 @@ impl History {
         self.days.iter().rev().max_by_key(|(_, &n)| n).map(|(&d, &n)| (d, n))
     }
 
-    /// The best week (Monday it starts on, hits).
-    pub fn best_week(&self) -> Option<(NaiveDate, u64)> {
+    /// Hits per week, by the Monday it starts on.
+    pub fn weeks(&self) -> BTreeMap<NaiveDate, u64> {
         let mut weeks: BTreeMap<NaiveDate, u64> = BTreeMap::new();
         for (&d, &n) in &self.days {
-            *weeks.entry(d - Duration::days(d.weekday().num_days_from_monday() as i64)).or_default() += n;
+            *weeks.entry(monday_of(d)).or_default() += n;
         }
-        weeks.into_iter().rev().max_by_key(|&(_, n)| n)
+        weeks
+    }
+
+    /// The best week (Monday it starts on, hits).
+    pub fn best_week(&self) -> Option<(NaiveDate, u64)> {
+        self.weeks().into_iter().rev().max_by_key(|&(_, n)| n)
+    }
+
+    /// Hits from `first` up to (not including) `end`.
+    pub fn total(&self, first: NaiveDate, end: NaiveDate) -> u64 {
+        self.days.range(first..end).map(|(_, n)| n).sum()
     }
 }
 
@@ -632,7 +618,7 @@ fn local_date(minute: i64) -> NaiveDate {
 
 /// The longest run of days in a row within `days`.
 pub fn longest_run(days: &BTreeMap<NaiveDate, u64>) -> i64 {
-    let h = History { days: days.clone(), best_minute: None };
+    let h = History { days: days.clone(), ..History::default() };
     h.longest_streak().map(|s| s.days()).unwrap_or(0)
 }
 
@@ -755,12 +741,26 @@ mod tests {
     fn buckets_cover_the_range() {
         let store = Store::new(std::env::temp_dir().join("modometer-stats-none"));
         for span in SPANS {
-            for &bucket in span.buckets() {
-                let s = compute(&store, "nobody", Query { span, offset: -1, bucket }, &BTreeMap::new(), None);
-                assert!(!s.counts.is_empty(), "{span:?} {bucket:?}");
-                assert!(s.counts.len() <= 1500, "{span:?} {bucket:?} {}", s.counts.len());
-                assert!(s.edges.windows(2).all(|w| w[0] < w[1]));
+            let s = compute(&store, "nobody", Query { span, offset: -1 }, &BTreeMap::new(), None);
+            assert!((1..=54).contains(&s.counts.len()), "{span:?} {}", s.counts.len());
+            assert!(s.edges.windows(2).all(|w| w[0] < w[1]));
+        }
+    }
+
+    #[test]
+    fn the_range_around_a_day_has_that_day_in_it() {
+        let d = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        for today in [d(2026, 12, 24), d(2026, 1, 1), d(2024, 2, 29), d(2027, 1, 3)] {
+            for back in (0..900).step_by(13) {
+                let date = today - Duration::days(back);
+                for span in [Span::Day, Span::Week, Span::Month, Span::Year] {
+                    let q = Query::containing(span, date, today);
+                    let (start, end) = q.days(today).unwrap();
+                    assert!(start <= date && date < end, "{span:?} {date} {today}");
+                    assert!((date..=today).contains(&q.last_day(today)), "{span:?} {date} {today}");
+                }
             }
+            assert_eq!(Query::containing(Span::All, d(2020, 5, 5), today).last_day(today), today);
         }
     }
 
@@ -783,22 +783,24 @@ mod tests {
         let mut pending = BTreeMap::new();
         pending.insert(m + 60, c);
 
-        let s = compute(&store, "P", Query { span: Span::Day, offset: 0, bucket: Bucket::Hour }, &pending, None);
+        let s = compute(&store, "P", Query { span: Span::Day, offset: 0 }, &pending, None);
         assert_eq!(s.total, 6);
-        assert_eq!(s.logged[9], 1);
-        assert_eq!(s.peak[10], 3);
+        assert_eq!(s.week_hours.iter().map(|d| d[9]).sum::<u64>(), 3);
+        assert_eq!(s.hour_slots[6][10], 3); // 10:30
         assert_eq!(s.busiest, Some((m, 3)));
         assert_eq!(s.logged_total, 2);
         assert_eq!(s.played_total, 2.0);
         // A pace of 6 hits a minute: each 3-hit minute is half a minute of playing.
-        let s = compute(&store, "P", Query { span: Span::Day, offset: 0, bucket: Bucket::Hour }, &pending, Some(6.0));
-        assert_eq!(s.played[9], 0.5);
+        let s = compute(&store, "P", Query { span: Span::Day, offset: 0 }, &pending, Some(6.0));
         assert_eq!(s.played_total, 1.0);
         assert_eq!(s.per_minute(), Some(6.0));
         assert_eq!(s.counts[9], 3);
         assert_eq!(s.counts[10], 3);
         assert_eq!(s.notes[64], 4);
         assert_eq!(s.vels[80], 2);
+        let h = History::compute(&store, "P", &pending, Some(6.0));
+        assert_eq!(h.days.get(&now.date()), Some(&6));
+        assert_eq!(h.played.get(&now.date()), Some(&1.0));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -888,6 +890,7 @@ mod tests {
         assert_eq!(h.best_day(), Some((d(5), 50)));
         // Mon 2 Nov – Sun 8 Nov 2026: 20 + 5 + 50 + 5.
         assert_eq!(h.best_week(), Some((d(2), 80)));
+        assert_eq!(h.total(d(2), d(6)), 75);
         assert_eq!(longest_run(&h.days), 3);
     }
 
@@ -910,7 +913,7 @@ mod tests {
             minutes.insert(start + m, c);
         }
         store.append("P", &minutes).unwrap();
-        let s = compute(&store, "P", Query { span: Span::Day, offset: 0, bucket: Bucket::Hour }, &BTreeMap::new(), None);
+        let s = compute(&store, "P", Query { span: Span::Day, offset: 0 }, &BTreeMap::new(), None);
         assert_eq!(s.sessions.len(), 2);
         assert_eq!((s.sessions[0].start, s.sessions[0].end, s.sessions[0].hits), (start, start + 6, 8));
         assert_eq!(s.sessions[1].pitch_classes[4], 2);

@@ -112,14 +112,32 @@ record new decisions here.
   and no other fields (`2026-11-05T15:04Z 42`), so totals, today, streaks, compaction and the cache
   work unchanged.
 - **What applies to audio profiles**: the counter (no Drums button), today's time, the streak, best
-  day and milestones in hours (1, 10, 25, 50, 100, 250, 500, 1,000 h, ...). Stats: Overview (the
-  timeline in time, time played, sessions, average per bucket) and Habits (calendar, when you play,
-  sessions, best day and week). No best minute (a full minute is 60 s), and no rhythm, kit, keys or
-  review pages.
+  day and milestones in hours (1, 10, 25, 50, 100, 250, 500, 1,000 h, ...). Stats: the History page
+  only (until 2026-12-24, Overview and Habits). No best minute (a full minute is 60 s), and no rhythm,
+  kit or keys pages.
 - **Free resizing** (owner): the editor is no longer held to 16:9. Any size goes, each side between
   0.75× and 3× of 800 × 450. The layout is scaled so 800 × 450 fits and stretches to fill the rest:
   extra width is shared between the two columns, extra height goes to the timeline and the lower
   panels, and the counter stays centred.
+
+## Owner's request (2026-12-24, simpler stats)
+
+- **Owner's request**: too many tabs and cluttered navigation for looking at past data; consolidate.
+  The git-style heatmap is the favourite; there may be too many bar graphs.
+
+How it was done (design choices, not the owner's words; open to change):
+- **Three pages instead of five**: Overview, Habits and Review became **History**; Rhythm and Kit/Keys
+  stay. An audio profile only has History, so it shows no tabs.
+- **The calendar is how you get around**: it stays put and outlines the range shown; days, months and
+  (in All) weeks and years can be clicked. Changing the span keeps the date you're looking at, and a
+  second click on it goes back to now.
+- **Toggles removed**: the bucket size (each span has one that fits it), what the timeline shows (notes,
+  time, velocity, tempo, timing) and the notes panel's three modes. Tempo, velocity and timing over
+  time are on Rhythm, notes on Keys, hits per drum on Kit. The **Hour** span went too: Day now shows
+  five-minute steps.
+- **Heatmaps instead of bar graphs**, including the timeline from the first requirements (counts per
+  bucket as bars): the calendar shows the days, All the weeks of every year, "when you play" the
+  hours. Bars are left only in lists that compare lengths: share per drum, and chords.
 
 ## Design
 
@@ -271,24 +289,25 @@ Times are stored in UTC and shown in local time, so DST changes and travel stay 
   hits monitor (note, name, velocity, gap since the drum's last note, ignored or not), and the
   retrigger guard setting, and the hi-hat pedal switch. Naming dialog: text field, preset names, Save/Remove/Cancel; hitting
   another pad while it's open switches the note.
-- Stats view: pages Overview, Rhythm, Kit (or Keys), Habits and Review; span (hour, day, week,
-  month, year, all) with previous/next. **Overview**: bucket size, a timeline with hover values
-  (notes, time, average velocity, median played tempo, or timing per bucket), notes by pitch class, by note (with your drum names, else GM drum names, and a
-  likely-scale guess) or by named drum, and a velocity histogram. Under the range: time played
-  (hover: minutes logged and the pace), notes a minute and the busiest minute (hover: when), and the
-  average per bucket over the buckets started so far (dropped if the line doesn't fit). The
-  timeline's tooltips give notes, time and the busiest minute.
-  **Rhythm**: tempo (played or project): most common, median, average, histogram; timing (average
-  distance from the grid and a word for it), swing, drift, and per drum ahead or behind.
-  **Kit**: per drum share, velocity histogram, ghost notes (velocity < 48) and accents (≥ 112),
-  "hardly played" under 1 %; top speed, rolls, fills; ride : hi-hat and shares by part of the kit;
-  hi-hat pedal (open 0–47, half 48–79, closed 80–127). **Keys**: top chords, range across the
-  keyboard, intervals, and the likely scale of the last sessions.
-  **Habits**: streak, longest streak, days played; a calendar of the 53 weeks up to the range's end
-  (click a day to see it); when you play (weekday × hour); sessions (a gap of 10 minutes ends one);
-  personal bests (all time). **Review**: tiles for the range: notes, time, days played, longest
-  streak, busiest day, prime time, favourite drum or key, tempo, timing, swing, top speed, rolls and
-  fills or favourite chord, sessions, busiest minute.
+- Stats view: pages History, Rhythm and Kit (or Keys); span (day, week, month, year, all) with
+  previous/next. A shared heatmap (`Editor::heat`) draws amounts: brightness follows the square root
+  of the count, so small amounts still show; every cell has a tooltip.
+  **History**: a line over all time (streak, longest streak, days played, best day, week and minute);
+  the calendar, 53 weeks up to today (more in a wider window), or the range's own year when it's
+  further back, with levels from the quartiles of what's shown. All, once the history is longer than
+  that: a row per year (the last seven) and a cell per ISO week. When you play: weekday × hour, or
+  for a day, five minutes × hour. The range in review: time played (hover: minutes logged and the
+  pace), notes a minute, the average a day (over the days so far), days played (hover: longest
+  streak), busiest day, sessions (a gap of 10 minutes ends one), busiest minute, favourite drum or key.
+  **Rhythm**: per bucket (hour in a day, day in a week or month, week in a year, month in all time):
+  tempo (played or project) as BPM × time, in 5, 10, 20 or 40 BPM rows so there are at most seven, plus
+  the most common, median and average; velocity × time in steps of 16; timing (average distance from
+  the grid and a word for it) as a line. Swing, drift, and per drum ahead or behind.
+  **Kit**: per drum (unnamed notes as Other) share, velocities, ghost notes (velocity < 48) and
+  accents (≥ 112), "hardly played" under 1 %; top speed, rolls, fills; ride : hi-hat and shares by
+  part of the kit; hi-hat pedal (open 0–47, half 48–79, closed 80–127). **Keys**: top chords; notes by
+  pitch class (with a likely-scale guess) and across the keyboard; intervals and top speed; the likely
+  scale of the last sessions.
 
 ## Open items
 

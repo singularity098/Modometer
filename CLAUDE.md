@@ -40,6 +40,9 @@ forever, with stats. Audio profiles count the time an audio signal comes in inst
 - Look: plain near-black background, Jost, Xythos's Iris gradient (#c688d6, #a85eea, #7278fe).
 - Light on CPU: nothing on the audio thread but a ring-buffer push (and, for audio profiles only, one
   peak scan per block); the UI draws only on change.
+- Stats view: few tabs and toggles, few bar graphs; the calendar heatmap is the favourite (owner,
+  2026-12-24). So: three pages (History, Rhythm, Kit/Keys), the calendar is how you get around, amounts
+  are drawn with `heat()` (`src/ui/mod.rs`), and bars are only for lists that compare lengths.
 - The editor resizes to any shape (each side 0.75x-3x of 800 x 450): draw code uses `self.w()`,
   `self.h()`, `self.extra()` and `self.columns()`, never the 800 x 450 constants.
 
@@ -54,10 +57,10 @@ src/stats.rs        Ranges and buckets in local time, histograms, summaries, ses
                     scale guess, chord names, GM drum names
 src/kit.rs          Per-profile settings.txt: profile type (MIDI or audio), audio threshold, drum map
                     (note -> name), retrigger guard, hi-hat pedal CC, roles
-src/ui/             The editor: baseview + femtovg (mod.rs: counter, overview), stats pages (pages.rs),
+src/ui/             The editor: baseview + femtovg (mod.rs: counter, stats frame, heatmaps), stats pages (pages.rs),
                     Drums view (kit.rs), colours and helpers (theme.rs)
 src/vst3/           VST3 factory and component (mod.rs), editor view embedding (view.rs)
-examples/preview.rs     The window on its own with fake data; --stats, --kit, --page <name>, --chart <name>,
+examples/preview.rs     The window on its own with fake data; --stats, --kit, --page <name>, --span <name>,
                         --profile <name> (Bass is an audio profile), --size WxH, --screenshot <png>
 examples/embed_test.rs  Embeds the editor via IPlugView into a parent window, like a host; --resize
 tests/vst3_host.rs      Drives the plugin through its VST3 interfaces
