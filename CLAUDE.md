@@ -94,6 +94,10 @@ the About box, kept in `update.json` in the data folder): it only notifies and l
 or installs, and never runs on the audio thread; `ModuleExit` waits for a check still running. Keep
 Actions artifact names (Yoink follows them). Never create a version tag or release without asking.
 
+(owner, 2026-12-25) Everything about the update check (on/off, Releases/Dev builds, Check Now
+with its answer, Get it) is in the About dialog, not in the settings, in every one of the owner's
+desktop apps. Check Now checks at once, whatever the daily limit and the on/off say.
+
 ## Lunar Magma, About and the license
 
 - Lunar Magma is the name the owner publishes this software under (owner, 2026-12-21). The About box (`draw_about` in `src/ui/mod.rs`, opened by clicking the logo on the counter; preview: `--about`) shows its logo, drawn as paths in our gradient (`src/ui/lunar_magma.rs`); the README uses `resources/branding/lunar-magma-*.svg`.

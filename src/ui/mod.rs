@@ -116,6 +116,8 @@ enum Action {
     UpdateChannel(bool),
     OpenUpdate,
     DismissUpdate,
+    /// Check Now: asks at once.
+    CheckUpdate,
     /// Swallows clicks on a panel.
     None,
 }
@@ -413,6 +415,10 @@ impl Editor {
             }
             Action::UpdateChannel(dev) => {
                 ui.watch.set_dev(dev);
+                ui.update_shown = ui.watch.shown();
+            }
+            Action::CheckUpdate => {
+                ui.watch.check_now();
                 ui.update_shown = ui.watch.shown();
             }
             Action::OpenUpdate => {
@@ -956,7 +962,7 @@ impl Editor {
         p.rect(0.0, 0.0, w, h);
         c.fill_path(&p, &Paint::color(Color::rgba(0, 0, 0, 150)));
         ui.regions.push((Rect::new(0.0, 0.0, w, h), Action::CloseOverlay));
-        let panel = Rect::new(w / 2.0 - 190.0, h / 2.0 - 205.0, 380.0, 410.0);
+        let panel = Rect::new(w / 2.0 - 190.0, h / 2.0 - 220.0, 380.0, 440.0);
         Self::rounded(c, panel, 8.0, Some(theme::popup_fill()), Some(theme::window_gradient(140)));
         ui.regions.push((panel, Action::None));
         let cx = w / 2.0;
@@ -974,7 +980,7 @@ impl Editor {
         self.text(c, cx, y + 24.0, "MIT license  ·  github.com/singularity098/Modometer", 12.0, theme::dim(), Align::Center);
         // The update check: on or off, and which builds.
         let (check, dev) = (ui.update_shown.check, ui.update_shown.dev);
-        let top = panel.y + panel.h - 92.0;
+        let top = panel.y + panel.h - 128.0;
         let mut x = cx - 172.0;
         for (label, width, selected, action) in [
             (if check { "Update check: on" } else { "Update check: off" }, 150.0, false, Action::ToggleUpdates),
@@ -988,6 +994,20 @@ impl Editor {
             self.text(c, r.x + r.w / 2.0, r.y + r.h / 2.0, label, 13.0, color, Align::Center);
             ui.regions.push((r, action));
             x += width + 6.0;
+        }
+        // Check Now, with what it answered beside it and a way to a later build.
+        let status = ui.update_shown.status.clone();
+        let newer = ui.update_shown.newer;
+        let status_w = self.measure(c, &status, 12.0, 400.0);
+        let buttons_w = 96.0 + if newer { 6.0 + 64.0 } else { 0.0 };
+        let y = panel.y + panel.h - 88.0;
+        let x = cx - (status_w + 12.0 + buttons_w) / 2.0;
+        self.text(c, x, y + 14.0, &status, 12.0, theme::dim(), Align::Left);
+        let check = Rect::new(x + status_w + 12.0, y, 96.0, 28.0);
+        self.button(c, ui, check, "Check Now", false, Action::CheckUpdate);
+        if newer {
+            let get = Rect::new(check.x + check.w + 6.0, y, 64.0, 28.0);
+            self.button(c, ui, get, "Get it", false, Action::OpenUpdate);
         }
         let r = Rect::new(cx - 44.0, panel.y + panel.h - 46.0, 88.0, 30.0);
         let hovered = r.contains(ui.mouse);
