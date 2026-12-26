@@ -101,12 +101,15 @@ impl Role {
             if has(&["pedal", "foot", "chick"]) { Role::HatPedal } else { Role::HiHat }
         } else if has(&["kick", "bass drum", "bd"]) {
             Role::Kick
-        } else if has(&["snare", "rim", "stick", "sd"]) {
+        } else if has(&["snare"]) {
             Role::Snare
         } else if has(&["tom"]) {
             Role::Tom
         } else if has(&["crash", "ride", "china", "splash", "cymbal", "bell", "stack"]) {
             Role::Cymbal
+        } else if has(&["rim", "stick", "sd"]) {
+            // Last: a tom or a ride has a rim or a stick sound too.
+            Role::Snare
         } else {
             Role::Other
         }
@@ -187,15 +190,14 @@ impl Kit {
 
     /// The profile's settings, or the defaults if it has none.
     pub fn load(profile_dir: &Path) -> Kit {
-        fs::read_to_string(profile_dir.join(SETTINGS_FILE)).map(|t| Kit::parse(&t)).unwrap_or_default()
+        // Lossy, so a stray character in a file edited by hand doesn't cost the other settings.
+        fs::read(profile_dir.join(SETTINGS_FILE)).map(|t| Kit::parse(&String::from_utf8_lossy(&t))).unwrap_or_default()
     }
 
     /// Writes the settings atomically (temp file + rename).
     pub fn save(&self, profile_dir: &Path) -> io::Result<()> {
         fs::create_dir_all(profile_dir)?;
-        let tmp = profile_dir.join(format!("{SETTINGS_FILE}.tmp{}", std::process::id()));
-        fs::write(&tmp, self.format())?;
-        fs::rename(tmp, profile_dir.join(SETTINGS_FILE))
+        crate::store::write_atomic(&profile_dir.join(SETTINGS_FILE), self.format())
     }
 
     pub fn name(&self, note: u8) -> Option<&str> {
@@ -333,6 +335,9 @@ mod tests {
         assert_eq!(Role::of_name("Kick"), Role::Kick);
         assert_eq!(Role::of_name("Cross stick"), Role::Snare);
         assert_eq!(Role::of_name("Floor tom"), Role::Tom);
+        assert_eq!(Role::of_name("Tom 1 rim"), Role::Tom);
+        assert_eq!(Role::of_name("Snare rim"), Role::Snare);
+        assert_eq!(Role::of_name("Rimshot"), Role::Snare);
         assert_eq!(Role::of_name("Ride bell"), Role::Cymbal);
         assert_eq!(Role::of_name("Cowbell"), Role::Cymbal);
         assert_eq!(Role::of_name("Clap"), Role::Other);

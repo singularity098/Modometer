@@ -13,6 +13,7 @@ pub mod theme;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -150,7 +151,7 @@ enum TempoSource {
 type PaceCache = Option<(String, i64, Option<f64>)>;
 /// A profile's history, and when it was worked out.
 type HistoryCache = Option<(String, Instant, Arc<History>)>;
-/// What the loading thread hands over.
+/// What a loading thread hands over.
 type Loaded = (Stats, Arc<History>);
 
 /// How long a cached pace is used before it's worked out again, in minutes.
@@ -192,8 +193,13 @@ struct Ui {
     query: Query,
     stats: Option<Stats>,
     history: Option<Arc<History>>,
-    incoming: Arc<Mutex<Option<Loaded>>>,
+    /// The newest load that's done, by its number.
+    incoming: Arc<Mutex<Option<(u64, Loaded)>>>,
+    /// The number of the last load started; the ones before it aren't wanted any more.
+    load: Arc<AtomicU64>,
     loading: bool,
+    /// The profile the last load was for.
+    stats_profile: String,
     pace: Arc<Mutex<PaceCache>>,
     history_cache: Arc<Mutex<HistoryCache>>,
     page: Page,
@@ -273,13 +279,15 @@ impl Editor {
             drawn_hover: (None, None),
             snapshot,
             seen_hits: shared.hits_seen(),
-            seen_generation: shared.generation.load(std::sync::atomic::Ordering::Relaxed),
+            seen_generation: shared.generation.load(Ordering::Relaxed),
             profiles: list_profiles(&shared),
             query: Query { span: span.unwrap_or(Span::Week), offset: 0 },
             stats: None,
             history: None,
             incoming: Arc::new(Mutex::new(None)),
+            load: Arc::new(AtomicU64::new(0)),
             loading: false,
+            stats_profile: String::new(),
             pace: Arc::new(Mutex::new(None)),
             history_cache: Arc::new(Mutex::new(None)),
             page,
@@ -358,6 +366,9 @@ impl Editor {
 
     fn load_stats(&self, ui: &mut Ui) {
         ui.loading = true;
+        ui.stats_profile = self.shared.profile_name();
+        let number = ui.load.fetch_add(1, Ordering::Relaxed) + 1;
+        let latest = Arc::clone(&ui.load);
         let shared = Arc::clone(&self.shared);
         let incoming = Arc::clone(&ui.incoming);
         let waker = self.ctx.waker();
@@ -365,34 +376,20 @@ impl Editor {
         let pace_cache = Arc::clone(&ui.pace);
         let history_cache = Arc::clone(&ui.history_cache);
         let audio = ui.kit.is_audio();
-        std::thread::spawn(move || {
-            let pending = shared.pending();
-            let profile = shared.profile_name();
-            let now = crate::store::now_minute();
-            let cached = pace_cache.lock().unwrap().clone();
-            let pace = match cached {
-                // An audio profile logs seconds, so 60 make a full minute.
-                _ if audio => Some(60.0),
-                Some((p, at, pace)) if p == profile && now - at < PACE_MAX_AGE => pace,
-                _ => {
-                    let pace = stats::pace(shared.store(), &profile, &pending);
-                    *pace_cache.lock().unwrap() = Some((profile.clone(), now, pace));
-                    pace
-                }
-            };
-            let s = stats::compute(shared.store(), &profile, query, &pending, pace);
-            let cached = history_cache.lock().unwrap().clone();
-            let history = match cached {
-                Some((p, at, h)) if p == profile && at.elapsed() < HISTORY_MAX_AGE => h,
-                _ => {
-                    let h = Arc::new(History::compute(shared.store(), &profile, &pending, pace));
-                    *history_cache.lock().unwrap() = Some((profile.clone(), Instant::now(), Arc::clone(&h)));
-                    h
-                }
-            };
-            *incoming.lock().unwrap() = Some((s, history));
+        update::keep(std::thread::spawn(move || {
+            // Clicked on already: only the last one is shown.
+            if latest.load(Ordering::Relaxed) != number {
+                return;
+            }
+            let loaded = load(&shared, query, audio, &pace_cache, &history_cache);
+            // Loads can finish out of order.
+            let mut incoming = incoming.lock().unwrap();
+            if incoming.as_ref().is_none_or(|(other, _)| *other < number) {
+                *incoming = Some((number, loaded));
+            }
+            drop(incoming);
             waker.request_redraw();
-        });
+        }));
     }
 
     fn hover_state(ui: &Ui) -> (Option<usize>, Option<usize>) {
@@ -422,11 +419,11 @@ impl Editor {
                 ui.update_shown = ui.watch.shown();
             }
             Action::OpenUpdate => {
-                let url = ui.watch.page_url();
-                if let Ok(mut child) = std::process::Command::new("xdg-open").arg(url).spawn() {
-                    // Reaped, so no zombie is left in the host.
-                    std::thread::spawn(move || child.wait());
-                }
+                // From a shell that's done at once: no zombie is left in the host, and nothing of ours
+                // waits for a browser that stays open.
+                let _ = std::process::Command::new("sh")
+                    .args(["-c", "xdg-open \"$1\" >/dev/null 2>&1 &", "sh", &ui.watch.page_url()])
+                    .status();
             }
             Action::DismissUpdate => {
                 ui.watch.dismiss();
@@ -643,7 +640,14 @@ impl Editor {
 
     /// A text button; returns its rect. Highlighted when hovered or `selected`.
     fn button(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, r: Rect, s: &str, selected: bool, action: Action) -> Rect {
-        let hovered = r.contains(ui.mouse) && matches!(ui.overlay, Overlay::None);
+        let reachable = matches!(ui.overlay, Overlay::None);
+        self.button_in(c, ui, r, s, selected, action, reachable)
+    }
+
+    /// A text button, on a dialog or (if `reachable`, no dialog is in front of it) under one.
+    #[allow(clippy::too_many_arguments)]
+    fn button_in(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, r: Rect, s: &str, selected: bool, action: Action, reachable: bool) -> Rect {
+        let hovered = reachable && r.contains(ui.mouse);
         if hovered {
             Self::rounded(c, r, 4.0, Some(theme::hover_fill()), None);
         }
@@ -667,9 +671,10 @@ impl Editor {
         ui.regions.push((r, Action::ShowAbout));
 
         // Profile picker, right of the logo.
-        let name = ui.snapshot.profile.clone();
+        let x = 26.0 + logo_w + 28.0;
+        let name = self.fit(c, &ui.snapshot.profile, 15.0, w - 204.0 - x - 40.0);
         let name_w = self.measure(c, &name, 15.0, 300.0);
-        let r = Rect::new(26.0 + logo_w + 28.0, 14.0, name_w + 40.0, 32.0);
+        let r = Rect::new(x, 14.0, name_w + 40.0, 32.0);
         ui.profile_x = r.x;
         let hovered = r.contains(ui.mouse) && matches!(ui.overlay, Overlay::None);
         if hovered || matches!(ui.overlay, Overlay::Profiles { .. }) {
@@ -864,7 +869,8 @@ impl Editor {
                 c.fill_path(&p, &theme::window_gradient(255));
             }
             let color = if selected { theme::text() } else { theme::text().with_alpha(170) };
-            self.text(c, r.x + 28.0, r.y + r.h / 2.0, &name, 14.0, color, Align::Left);
+            let fitted = self.fit(c, &name, 14.0, r.w - if audio { 84.0 } else { 40.0 });
+            self.text(c, r.x + 28.0, r.y + r.h / 2.0, &fitted, 14.0, color, Align::Left);
             if audio {
                 self.text(c, r.x + r.w - 12.0, r.y + r.h / 2.0, "audio", 11.5, theme::faint(), Align::Right);
             }
@@ -887,6 +893,27 @@ impl Editor {
         ui.regions.push((r, Action::NewProfile));
     }
 
+    /// A text field with a caret after its text, or a hint while it's empty. Of a text too long for
+    /// it, the end shows.
+    fn text_field(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, r: Rect, text: &str, hint: &str) {
+        Self::rounded(c, r, 4.0, Some(Color::rgba(0, 0, 0, 120)), Some(Paint::color(theme::hairline())));
+        ui.regions.push((r, Action::Field));
+        let y = r.y + r.h / 2.0;
+        let tw = if text.is_empty() { 0.0 } else { self.measure(c, text, 15.0, 300.0) };
+        let x = r.x + 12.0 - (tw - (r.w - 26.0)).max(0.0);
+        c.save();
+        c.scissor(r.x + 8.0, r.y, r.w - 16.0, r.h);
+        if text.is_empty() {
+            self.text(c, x, y, hint, 15.0, theme::faint(), Align::Left);
+        } else {
+            self.text(c, x, y, text, 15.0, theme::text(), Align::Left);
+        }
+        let mut caret = Path::new();
+        caret.rect(x + tw + 1.0, r.y + 10.0, 1.0, r.h - 20.0);
+        c.fill_path(&caret, &theme::window_gradient(255));
+        c.restore();
+    }
+
     fn draw_new_profile(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, text: &str, error: Option<&str>, audio: bool) {
         let (w, h) = (self.w(), self.h());
         let mut p = Path::new();
@@ -898,18 +925,7 @@ impl Editor {
         self.label(c, panel.x + 24.0, panel.y + 30.0, "New profile", theme::dim(), Align::Left);
 
         let field = Rect::new(panel.x + 24.0, panel.y + 52.0, panel.w - 48.0, 38.0);
-        Self::rounded(c, field, 4.0, Some(Color::rgba(0, 0, 0, 120)), Some(Paint::color(theme::hairline())));
-        ui.regions.push((field, Action::Field));
-        let tw = if text.is_empty() {
-            let hint = if audio { "Bass, Vocals, …" } else { "Drums, Keys, …" };
-            self.text(c, field.x + 12.0, field.y + field.h / 2.0, hint, 15.0, theme::faint(), Align::Left);
-            0.0
-        } else {
-            self.text(c, field.x + 12.0, field.y + field.h / 2.0, text, 15.0, theme::text(), Align::Left)
-        };
-        let mut caret = Path::new();
-        caret.rect(field.x + 12.0 + tw + 1.0, field.y + 10.0, 1.0, field.h - 20.0);
-        c.fill_path(&caret, &theme::window_gradient(255));
+        self.text_field(c, ui, field, text, if audio { "Bass, Vocals, …" } else { "Drums, Keys, …" });
 
         // What it counts: MIDI notes, or time with an audio signal.
         let half = (field.w - 4.0) / 2.0;
@@ -1004,10 +1020,10 @@ impl Editor {
         let x = cx - (status_w + 12.0 + buttons_w) / 2.0;
         self.text(c, x, y + 14.0, &status, 12.0, theme::dim(), Align::Left);
         let check = Rect::new(x + status_w + 12.0, y, 96.0, 28.0);
-        self.button(c, ui, check, "Check Now", false, Action::CheckUpdate);
+        self.button_in(c, ui, check, "Check Now", false, Action::CheckUpdate, true);
         if newer {
             let get = Rect::new(check.x + check.w + 6.0, y, 64.0, 28.0);
-            self.button(c, ui, get, "Get it", false, Action::OpenUpdate);
+            self.button_in(c, ui, get, "Get it", false, Action::OpenUpdate, true);
         }
         let r = Rect::new(cx - 44.0, panel.y + panel.h - 46.0, 88.0, 30.0);
         let hovered = r.contains(ui.mouse);
@@ -1279,7 +1295,8 @@ impl Editor {
 
         let mut ui = self.ui.borrow_mut();
         let ui = &mut *ui;
-        if let Some((s, h)) = ui.incoming.lock().unwrap().take() {
+        let incoming = ui.incoming.lock().unwrap().take();
+        if let Some((_, (s, h))) = incoming.filter(|(number, _)| *number == ui.load.load(Ordering::Relaxed)) {
             ui.stats = Some(s);
             ui.history = Some(h);
             ui.loading = false;
@@ -1292,6 +1309,10 @@ impl Editor {
                 ui.view = View::Counter;
             }
             ui.page = Page::History;
+        }
+        // The host can switch profiles too (it restored an earlier state, say).
+        if ui.view == View::Stats && ui.stats_profile != ui.snapshot.profile {
+            self.load_stats(ui);
         }
         // A new celebration sparkles (a busier minute than the last busiest doesn't again).
         let kind = |c: &Option<Cheer>| match c {
@@ -1447,9 +1468,11 @@ impl WindowHandler for Editor {
         if self.timer.borrow().as_ref() != Some(timer) {
             return;
         }
+        // The setting can change in another instance too, or by hand.
+        self.shared.tell_pedal_cc();
         let mut ui = self.ui.borrow_mut();
         let hits = self.shared.hits_seen();
-        let generation = self.shared.generation.load(std::sync::atomic::Ordering::Relaxed);
+        let generation = self.shared.generation.load(Ordering::Relaxed);
         let stats_ready = ui.incoming.lock().map(|s| s.is_some()).unwrap_or(false);
         let sparkling = ui.cheer_started.is_some_and(|t| t.elapsed() < CHEER_ANIMATION + Duration::from_millis(100));
         if ui.watch.tick() {
@@ -1536,6 +1559,42 @@ impl WindowHandler for Editor {
     }
 }
 
+/// Works out the stats and the history of the current profile. `pace_cache` and `history_cache` keep
+/// what changes slowly.
+fn load(shared: &Shared, query: Query, audio: bool, pace_cache: &Mutex<PaceCache>, history_cache: &Mutex<HistoryCache>) -> Loaded {
+    let mut tries = 3;
+    loop {
+        let (profile, pending, mark) = shared.unsaved();
+        let now = crate::store::now_minute();
+        let cached = pace_cache.lock().unwrap().clone();
+        let pace = match cached {
+            // An audio profile logs seconds, so 60 make a full minute.
+            _ if audio => Some(60.0),
+            Some((p, at, pace)) if p == profile && now - at < PACE_MAX_AGE => pace,
+            _ => {
+                let pace = stats::pace(shared.store(), &profile, &pending);
+                *pace_cache.lock().unwrap() = Some((profile.clone(), now, pace));
+                pace
+            }
+        };
+        let s = stats::compute(shared.store(), &profile, query, &pending, pace);
+        let cached = history_cache.lock().unwrap().clone().filter(|(p, at, _)| *p == profile && at.elapsed() < HISTORY_MAX_AGE);
+        let history = match &cached {
+            Some((_, _, h)) => Arc::clone(h),
+            None => Arc::new(History::compute(shared.store(), &profile, &pending, pace)),
+        };
+        // An autosave just now can put the unsaved minutes in the logs too: look again.
+        tries -= 1;
+        if tries > 0 && !shared.still_unsaved(mark) {
+            continue;
+        }
+        if cached.is_none() {
+            *history_cache.lock().unwrap() = Some((profile, Instant::now(), Arc::clone(&history)));
+        }
+        return (s, history);
+    }
+}
+
 /// The profiles, and whether each is an audio profile.
 fn list_profiles(shared: &Shared) -> Vec<(String, bool)> {
     let store = shared.store();
@@ -1613,6 +1672,33 @@ fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_loaded_during_an_autosave_count_nothing_twice() {
+        let dir = std::env::temp_dir().join(format!("modometer-ui-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Shared::new(crate::store::Store::new(dir.clone()));
+        let now = crate::store::now_minute() as u32;
+        let query = Query { span: Span::All, offset: 0 };
+        for round in 1..=12u64 {
+            // A few hundred unsaved minutes, saved while the stats load.
+            (0..300).for_each(|k| shared.record_hit(now - 400 + k, 38, 90));
+            let start = std::sync::Barrier::new(2);
+            let (stats, history) = std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    shared.save();
+                });
+                start.wait();
+                load(&shared, query, false, &Mutex::new(None), &Mutex::new(None))
+            });
+            assert_eq!(stats.total, round * 300);
+            assert_eq!(history.days.values().sum::<u64>(), round * 300);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn fit_fills_the_window() {
         assert_eq!(super::fit(800.0, 450.0), (1.0, 800.0, 450.0));

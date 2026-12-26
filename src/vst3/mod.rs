@@ -250,7 +250,7 @@ impl IAudioProcessorTrait for Modometer {
         outputs: *mut SpeakerArrangement,
         num_outs: i32,
     ) -> tresult {
-        if num_ins == 1 && num_outs == 1 && *inputs == SpeakerArr::kStereo && *outputs == SpeakerArr::kStereo {
+        if num_ins == 1 && num_outs == 1 && !inputs.is_null() && !outputs.is_null() && *inputs == SpeakerArr::kStereo && *outputs == SpeakerArr::kStereo {
             kResultTrue
         } else {
             kResultFalse
@@ -327,7 +327,6 @@ impl IAudioProcessorTrait for Modometer {
 impl Modometer {
     /// Counts the block's note-ons, with the host's tempo and the hi-hat pedal. Audio thread.
     unsafe fn count(&self, data: &ProcessData, guard: &mut Guard, clock: u64) {
-
         // The host's tempo, while its transport plays.
         guard.host_bpm_x10 = match data.processContext.as_ref() {
             Some(ctx) => {
@@ -350,9 +349,10 @@ impl Modometer {
                 }
                 for k in 0..q.getPointCount() {
                     let (mut offset, mut value) = (0, 0.0);
-                    if q.getPoint(k, &mut offset, &mut value) == kResultOk && pedal_n < pedal.len() {
-                        pedal[pedal_n] = (offset, (value * 127.0).round().clamp(0.0, 127.0) as u8);
-                        pedal_n += 1;
+                    if q.getPoint(k, &mut offset, &mut value) == kResultOk {
+                        // With more changes than fit, the last one still counts: it's where the pedal stays.
+                        pedal_n = (pedal_n + 1).min(pedal.len());
+                        pedal[pedal_n - 1] = (offset, (value * 127.0).round().clamp(0.0, 127.0) as u8);
                     }
                 }
             }
@@ -418,26 +418,42 @@ impl Modometer {
         peak
     }
 
+    /// Copies the input to the output; output channels with no input to copy are silent (their
+    /// buffers can hold anything).
     unsafe fn copy_audio(&self, data: &ProcessData) {
         let n = data.numSamples.max(0) as usize;
-        if data.numInputs >= 1 && data.numOutputs >= 1 && n > 0 && !data.inputs.is_null() && !data.outputs.is_null() {
-            let (inp, out) = (&*data.inputs, &mut *data.outputs);
-            let channels = inp.numChannels.min(out.numChannels).max(0) as usize;
-            out.silenceFlags = inp.silenceFlags;
-            for ch in 0..channels {
-                if data.symbolicSampleSize == SymbolicSampleSizes_::kSample64 as i32 {
-                    let (i, o) = (*inp.__field0.channelBuffers64.add(ch), *out.__field0.channelBuffers64.add(ch));
-                    if !i.is_null() && !o.is_null() && i != o {
-                        ptr::copy_nonoverlapping(i, o, n);
-                    }
-                } else {
-                    let (i, o) = (*inp.__field0.channelBuffers32.add(ch), *out.__field0.channelBuffers32.add(ch));
-                    if !i.is_null() && !o.is_null() && i != o {
-                        ptr::copy_nonoverlapping(i, o, n);
-                    }
-                }
+        if data.numOutputs < 1 || n == 0 || data.outputs.is_null() {
+            return;
+        }
+        let out = &mut *data.outputs;
+        let inp = if data.numInputs >= 1 { data.inputs.as_ref() } else { None };
+        out.silenceFlags = inp.map_or(0, |i| i.silenceFlags);
+        let wide = data.symbolicSampleSize == SymbolicSampleSizes_::kSample64 as i32;
+        for ch in 0..out.numChannels.max(0) as usize {
+            let i = inp.filter(|i| ch < i.numChannels.max(0) as usize);
+            if wide {
+                copy_channel(i.map(|i| i.__field0.channelBuffers64), out.__field0.channelBuffers64, ch, n);
+            } else {
+                copy_channel(i.map(|i| i.__field0.channelBuffers32), out.__field0.channelBuffers32, ch, n);
             }
         }
+    }
+}
+
+/// Copies `n` samples of a channel, or writes silence if there's no input for it.
+unsafe fn copy_channel<T: Copy>(input: Option<*mut *mut T>, output: *mut *mut T, ch: usize, n: usize) {
+    if output.is_null() {
+        return;
+    }
+    let o = *output.add(ch);
+    let i = input.filter(|i| !i.is_null()).map_or(ptr::null_mut(), |i| *i.add(ch));
+    if o.is_null() || i == o {
+        return;
+    }
+    if i.is_null() {
+        ptr::write_bytes(o, 0, n);
+    } else {
+        ptr::copy_nonoverlapping(i, o, n);
     }
 }
 
@@ -626,6 +642,6 @@ pub extern "system" fn ModuleEntry(_library_handle: *mut c_void) -> bool {
 #[cfg(target_os = "linux")]
 #[no_mangle]
 pub extern "system" fn ModuleExit() -> bool {
-    crate::update::join_checks();
+    crate::update::join_all();
     true
 }

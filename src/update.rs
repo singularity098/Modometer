@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 singularity098
+
 //! Which build this is, and the update check: at most once a day, `build.json` is read from the
 //! chosen channel's GitHub release, and a notice offers a later build, linking to the release page.
 //! Check Now asks at once, whatever the day's limit and the on/off say, and answers beside it.
@@ -189,6 +192,9 @@ impl Updates {
 
     /// Changes the file: read again first, so another instance's choices aren't undone.
     fn change(&mut self, change: impl FnOnce(&mut State)) {
+        // One at a time: a check's thread and the window (or two instances) would undo each other.
+        static CHANGING: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = CHANGING.lock();
         self.reload();
         change(&mut self.state);
         let Ok(json) = serde_json::to_string_pretty(&self.state) else {
@@ -197,10 +203,7 @@ impl Updates {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let temporary = self.path.with_extension("json.tmp");
-        if std::fs::write(&temporary, json).is_ok() {
-            let _ = std::fs::rename(&temporary, &self.path);
-        }
+        let _ = crate::store::write_atomic(&self.path, json);
     }
 }
 
@@ -295,6 +298,8 @@ impl Watch {
 
     /// Check Now: asks at once; [`Watch::tick`] says when the answer is there.
     pub fn check_now(&mut self) {
+        // Another instance may have picked the other channel.
+        self.updates.reload();
         let channel = self.updates.chosen_channel();
         if let Ok(mut asked) = self.asked.lock() {
             if *asked == Asked::Checking(channel) {
@@ -312,10 +317,7 @@ impl Watch {
             }
             found.store(true, Ordering::Release);
         };
-        let thread = self.updates.check_now(done);
-        if let Ok(mut running) = RUNNING.lock() {
-            running.push(thread);
-        }
+        keep(self.updates.check_now(done));
     }
 
     pub fn dismiss(&mut self) {
@@ -342,18 +344,24 @@ impl Watch {
             .updates
             .check(move || found.store(true, Ordering::Release))
         {
-            if let Ok(mut running) = RUNNING.lock() {
-                running.push(thread);
-            }
+            keep(thread);
         }
     }
 }
 
-/// Checks started and maybe still running: the plugin's code can't be unloaded under them.
+/// Threads started and maybe still running: the plugin's code can't be unloaded under them.
 static RUNNING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
-/// Waits for any check still running, before the host unloads the plugin.
-pub fn join_checks() {
+/// Has [`join_all`] wait for a thread (a check, or the stats loading).
+pub fn keep(thread: JoinHandle<()>) {
+    if let Ok(mut running) = RUNNING.lock() {
+        running.retain(|t| !t.is_finished());
+        running.push(thread);
+    }
+}
+
+/// Waits for any of those still running, before the host unloads the plugin.
+pub fn join_all() {
     let running = RUNNING.lock().map(|mut r| std::mem::take(&mut *r));
     for thread in running.into_iter().flatten() {
         let _ = thread.join();
@@ -544,6 +552,25 @@ mod tests {
         assert_eq!(parse(text, "release"), None);
         assert_eq!(parse(r#"{"version": "x", "build": 1, "channel": "dev"}"#, "dev"), None);
         assert_eq!(parse("Not Found", "dev"), None);
+    }
+
+    #[test]
+    fn changes_made_together_are_all_kept() {
+        let path = std::env::temp_dir().join(format!("update-together-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::thread::scope(|s| {
+            for n in 0..8u32 {
+                let path = &path;
+                s.spawn(move || {
+                    for k in 0..10 {
+                        let change = |state: &mut State| drop(state.checked.insert(format!("{n}-{k}"), Checked::default()));
+                        Updates::load(path, "owner/name").change(change);
+                    }
+                });
+            }
+        });
+        assert_eq!(read(&path).checked.len(), 80);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

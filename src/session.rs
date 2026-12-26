@@ -282,16 +282,20 @@ pub struct Shared {
     size: AtomicU64,
     /// The current profile's hi-hat pedal CC (0 = not read), for the plugin's MIDI mapping.
     pedal_cc: AtomicU8,
+    /// The pedal CC the host was last told about (see [`Shared::tell_pedal_cc`]).
+    told_pedal_cc: AtomicU8,
     /// The current profile is an audio profile, its threshold (linear peak, f32 bits), and
     /// whether it's playing right now (set by the audio thread).
     audio: AtomicBool,
     threshold: AtomicU32,
     playing: AtomicBool,
-    /// Called (on the UI thread) when the pedal CC setting changes, so the plugin can tell the host.
+    /// Called when the pedal CC changes, so the plugin can tell the host.
     on_pedal_cc: Mutex<Option<Box<dyn Fn() + Send>>>,
     profile: Mutex<Profile>,
     /// Bumped whenever what the UI shows changes for a reason other than a hit.
     pub generation: AtomicU64,
+    /// Bumped before pending minutes move to the logs, see [`Shared::unsaved`].
+    saves: AtomicU64,
     stop: Mutex<bool>,
     /// Wakes the saver early (with `wake`).
     kick: AtomicBool,
@@ -328,12 +332,14 @@ impl Shared {
             recent_seq: AtomicU32::new(0),
             size: AtomicU64::new(pack_size(EDITOR_SIZE)),
             pedal_cc: AtomicU8::new(0),
+            told_pedal_cc: AtomicU8::new(0),
             audio: AtomicBool::new(false),
             threshold: AtomicU32::new(Kit::default().threshold().to_bits()),
             playing: AtomicBool::new(false),
             on_pedal_cc: Mutex::new(None),
             profile: Mutex::new(Profile::empty(String::new())),
             generation: AtomicU64::new(0),
+            saves: AtomicU64::new(0),
             stop: Mutex::new(false),
             kick: AtomicBool::new(false),
             wake: Condvar::new(),
@@ -349,6 +355,7 @@ impl Shared {
         let name = if shared.store.profile_dir(store::DEFAULT_PROFILE).is_dir() { store::DEFAULT_PROFILE.to_string() } else { name };
         let p = Profile::load(&shared.store, name);
         shared.apply_kit(&p.kit);
+        shared.told_pedal_cc.store(shared.pedal_cc(), Ordering::Relaxed);
         *shared.profile.lock().unwrap() = p;
         shared
     }
@@ -521,16 +528,23 @@ impl Shared {
 
     /// Reads (or stops reading) the hi-hat pedal. Call from the UI thread.
     pub fn set_pedal_cc(&self, cc: u8) {
-        let before = self.pedal_cc();
         self.change_kit(|k| k.pedal_cc = cc.min(127));
-        if before != self.pedal_cc() {
+        self.tell_pedal_cc();
+    }
+
+    /// Tells the host if the pedal CC isn't the one it last heard of: the setting changed (here, in
+    /// another instance or by hand), or another profile was selected. Call from the UI thread,
+    /// without the profile locked (the host may ask for the plugin's state).
+    pub fn tell_pedal_cc(&self) {
+        let cc = self.pedal_cc();
+        if self.told_pedal_cc.swap(cc, Ordering::Relaxed) != cc {
             if let Some(f) = self.on_pedal_cc.lock().unwrap().as_ref() {
                 f();
             }
         }
     }
 
-    /// Sets what to call (on the UI thread) when the pedal CC changes.
+    /// Sets what to call when the pedal CC changes.
     pub fn on_pedal_cc_change(&self, f: Option<Box<dyn Fn() + Send>>) {
         *self.on_pedal_cc.lock().unwrap() = f;
     }
@@ -542,10 +556,14 @@ impl Shared {
 
     fn change_kit(&self, f: impl FnOnce(&mut Kit)) {
         let mut p = self.profile.lock().unwrap();
+        let dir = self.store.profile_dir(&p.name);
+        // Another instance's change we haven't picked up yet mustn't be undone.
+        if settings_mtime(&dir) != p.kit_mtime {
+            p.kit = Kit::load(&dir);
+        }
         f(&mut p.kit);
         self.apply_kit(&p.kit);
         p.kit_changed();
-        let dir = self.store.profile_dir(&p.name);
         if let Err(e) = p.kit.save(&dir) {
             eprintln!("Modometer: couldn't save settings of {}: {e}", p.name);
         }
@@ -671,11 +689,23 @@ impl Shared {
         self.profile.lock().unwrap().name.clone()
     }
 
-    /// Unsaved minutes, for the stats view to include.
+    /// Unsaved minutes.
     pub fn pending(&self) -> BTreeMap<i64, MinuteCounts> {
+        self.unsaved().1
+    }
+
+    /// The profile, its unsaved minutes for the stats to add to its logs, and a mark for
+    /// [`Self::still_unsaved`].
+    pub fn unsaved(&self) -> (String, BTreeMap<i64, MinuteCounts>, u64) {
         let mut p = self.profile.lock().unwrap();
         self.drain_into(&mut p);
-        p.pending.clone()
+        (p.name.clone(), p.pending.clone(), self.saves.load(Ordering::SeqCst))
+    }
+
+    /// Whether nothing was saved since [`Self::unsaved`] gave `mark`. If something was, logs read
+    /// in the meantime may have those minutes too, which would count them twice.
+    pub fn still_unsaved(&self, mark: u64) -> bool {
+        self.saves.load(Ordering::SeqCst) == mark
     }
 
     /// Saves now if there's anything unsaved, and picks up other instances' saves.
@@ -696,16 +726,21 @@ impl Shared {
     }
 
     fn save_locked(&self, p: &mut Profile) {
-        if !p.pending.is_empty() {
-            match self.store.append(&p.name, &p.pending) {
-                Ok(_) => {
-                    p.pending.clear();
-                    p.pending_total = 0;
-                }
-                Err(e) => eprintln!("Modometer: couldn't save {}: {e}", p.name),
-            }
-        }
         let before = p.saved_total + p.pending_total;
+        if !p.pending.is_empty() {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+        }
+        // A month at a time, so if one can't be saved, those before it aren't saved again later.
+        while let Some((&first, _)) = p.pending.first_key_value() {
+            let later = p.pending.split_off(&Month::of_minute(first).next().start_minute());
+            if let Err(e) = self.store.append(&p.name, &p.pending) {
+                eprintln!("Modometer: couldn't save {}: {e}", p.name);
+                p.pending.extend(later);
+                break;
+            }
+            p.pending = later;
+        }
+        p.pending_total = p.pending.values().map(|c| c.total as u64).sum();
         p.refresh(&self.store);
         if p.saved_total + p.pending_total != before {
             // Another instance saved hits to this profile.
@@ -727,8 +762,17 @@ impl Shared {
         store::Cache { logs: p.months.clone(), gz: p.gz.clone() }
     }
 
-    /// Switches this instance to another profile, saving the current one first.
+    /// Switches this instance to another profile, saving the current one first. It stays on the
+    /// current one if that can't be saved (its notes would be lost), or if the name can't be one.
     pub fn select_profile(&self, name: &str) {
+        // A folder made or renamed by hand goes by its own name, whatever we'd have made of it.
+        let name = match self.store.list_profiles().into_iter().find(|n| n == name) {
+            Some(name) => name,
+            None => match self.store.create_profile(name) {
+                Ok(name) => name,
+                Err(e) => return eprintln!("Modometer: couldn't select {name:?}: {e}"),
+            },
+        };
         let mut p = self.profile.lock().unwrap();
         if p.name == name {
             return;
@@ -737,12 +781,15 @@ impl Shared {
         let pr = &mut *p;
         pr.analyzer.flush(&mut pr.pending);
         self.save_locked(&mut p);
+        if !p.pending.is_empty() {
+            return;
+        }
         let _ = self.store.write_cache(&p.name, &Self::cache_of(&p));
-        let name = self.store.create_profile(name).unwrap_or_else(|_| name.to_string());
         *p = Profile::load(&self.store, name);
         self.apply_kit(&p.kit);
         self.generation.fetch_add(1, Ordering::Relaxed);
         drop(p);
+        self.tell_pedal_cc();
         // The saver works out the new profile's records now.
         self.kick.store(true, Ordering::Relaxed);
         self.wake.notify_all();
@@ -763,6 +810,9 @@ impl Shared {
             kit.save(&self.store.profile_dir(&name)).map_err(|e| e.to_string())?;
         }
         self.select_profile(&name);
+        if self.profile_name() != name {
+            return Err("Couldn't save the current profile's notes".into());
+        }
         Ok(name)
     }
 
@@ -838,6 +888,8 @@ impl Shared {
         if current {
             return;
         }
+        // The last notes before midnight may not be saved yet.
+        self.save();
         let records = Records::compute(&self.store, name, today);
         let mut p = self.profile.lock().unwrap();
         if p.name == name {
@@ -918,6 +970,8 @@ impl Profile {
         p.kit_changed();
         p.kit_mtime = settings_mtime(&dir);
         let cache = store.read_cache(&p.name);
+        // Not while another instance compacts a month.
+        let _reading = Store::reading();
         let recent = Month::of_minute(store::now_minute() - 2 * 1440);
         for month in store.months(&p.name) {
             let gz = store.gz_path(&p.name, month);
@@ -1281,6 +1335,115 @@ mod tests {
         s.record_second(store::now_minute() as u32);
         s.record_hit(store::now_minute() as u32, 60, 100);
         assert_eq!(s.snapshot().total, 1);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn a_failed_save_counts_nothing_twice() {
+        let store = temp_store("failed-save");
+        let s = Shared::new(store.clone());
+        // Unsaved notes on both sides of a month's end, and the second month can't be written.
+        let end = Month { year: 2020, month: 5 }.start_minute() as u32;
+        s.record_hit(end - 1, 36, 100);
+        s.record_hit(end, 38, 100);
+        let blocked = store.month_path("Default", Month { year: 2020, month: 5 });
+        std::fs::create_dir_all(&blocked).unwrap();
+        s.save();
+        s.save();
+        assert_eq!(s.pending().len(), 1, "only the month that failed is still unsaved");
+        std::fs::remove_dir(&blocked).unwrap();
+        s.save();
+        assert!(s.pending().is_empty());
+        s.shutdown();
+        assert_eq!(Shared::new(store.clone()).snapshot().total, 2);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn notes_that_cannot_be_saved_are_not_dropped_by_a_switch() {
+        let store = temp_store("switch-unsaved");
+        let s = Shared::new(store.clone());
+        store.create_profile("Keys").unwrap();
+        let now = store::now_minute();
+        let blocked = store.month_path("Default", Month::of_minute(now));
+        std::fs::create_dir_all(&blocked).unwrap();
+        s.record_hit(now as u32, 36, 100);
+        s.select_profile("Keys");
+        assert_eq!((s.profile_name().as_str(), s.snapshot().total), ("Default", 1));
+        std::fs::remove_dir(&blocked).unwrap();
+        s.select_profile("Keys");
+        assert_eq!((s.profile_name().as_str(), s.snapshot().total), ("Keys", 0));
+        s.select_profile("Default");
+        assert_eq!(s.snapshot().total, 1);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn instances_keep_each_others_settings() {
+        let store = temp_store("settings");
+        let a = Shared::new(store.clone());
+        let b = Shared::new(store.clone());
+        a.set_drum_name(38, Some("Snare")).unwrap();
+        // b hasn't seen a's change yet when it makes its own.
+        b.set_retrigger_ms(50);
+        let kit = Kit::load(&store.profile_dir("Default"));
+        assert_eq!((kit.name(38), kit.retrigger_ms), (Some("Snare"), 50));
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn the_host_hears_when_a_switch_changes_the_pedal() {
+        let store = temp_store("pedal");
+        let s = Shared::new(store.clone());
+        let told = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&told);
+        s.on_pedal_cc_change(Some(Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        })));
+        let told = || told.load(Ordering::Relaxed);
+        s.create_profile("Drums").unwrap();
+        assert_eq!(told(), 0);
+        s.set_pedal_cc(4);
+        assert_eq!(told(), 1);
+        s.select_profile("Default");
+        assert_eq!((s.pedal_cc(), told()), (0, 2));
+        s.select_profile("Drums");
+        assert_eq!((s.pedal_cc(), told()), (4, 3));
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn a_state_with_a_bad_profile_name_changes_nothing() {
+        let store = temp_store("bad-name");
+        let s = Shared::new(store.clone());
+        for bad in ["..", ".hidden", "", "  "] {
+            s.select_profile(bad);
+            assert_eq!(s.profile_name(), "Default");
+        }
+        s.select_profile("Keys/Synth");
+        assert_eq!(s.profile_name(), "Keys-Synth");
+        // A folder renamed by hand is found under its own name, even one we wouldn't make.
+        let long = "A name longer than the forty-eight characters we allow in the dialog";
+        std::fs::create_dir_all(store.profile_dir(long)).unwrap();
+        s.select_profile(long);
+        assert_eq!(s.profile_name(), long);
+        assert_eq!(store.list_profiles(), [long, "Default", "Keys-Synth"]);
+        let _ = std::fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn our_own_saves_are_not_news() {
+        let store = temp_store("generation");
+        let a = Shared::new(store.clone());
+        let b = Shared::new(store.clone());
+        let now = store::now_minute() as u32;
+        let news = |s: &Shared| s.generation.load(Ordering::Relaxed);
+        let (na, nb) = (news(&a), news(&b));
+        a.record_hit(now, 36, 100);
+        a.save();
+        assert_eq!(news(&a), na);
+        b.save();
+        assert_eq!(news(&b), nb + 1);
         let _ = std::fs::remove_dir_all(store.root());
     }
 

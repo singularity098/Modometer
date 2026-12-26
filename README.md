@@ -1,6 +1,6 @@
 ![Modometer](resources/branding/banner.svg)
 
-A VST3 plugin for Linux, by Kaia, that counts every note you play, forever.
+A VST3 plugin for Linux, by Lunar Magma, that counts every note you play, forever.
 
 ![Modometer](docs/images/counter.png)
 
@@ -49,7 +49,7 @@ your playing, put it in the track's **Input FX**, not the normal FX chain:
 
 1. Open the track's **Input FX** chain: in the mixer, click **IN FX** above the track's FX slots
    (right-clicking the FX button on the track panel also offers it).
-2. Add **Modometer (Kaia)**.
+2. Add **Modometer (Lunar Magma)**.
 3. Record-arm the track with record monitoring on, as you would to play live.
 
 Input FX only see the live input, so playback is never counted. Put your instrument in the normal FX

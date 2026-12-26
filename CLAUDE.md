@@ -35,6 +35,8 @@ forever, with stats. Audio profiles count the time an audio signal comes in inst
   passes MIDI on.
 - Storage: append-only per-month text logs, one line per minute (see Requirements). Velocity is kept.
   Months older than last month are compacted to `YYYY-MM.log.gz` (flate2, pure-Rust miniz_oxide).
+  A host runs every instance in one process, so files are replaced with `store::write_atomic` (a
+  temporary name per write, not per process).
 - Analysis (tempo, timing against a grid fitted to the playing, rolls, chords, ...) runs on the
   saver thread, never the audio thread. The hi-hat pedal (CC 4 via `IMidiMapping`) stays opt-in.
 - Look: plain near-black background, Jost, Xythos's Iris gradient (#c688d6, #a85eea, #7278fe).
@@ -91,8 +93,9 @@ channel release, dev or local (`APP_BUILD` / `APP_CHANNEL` at compile time). CI 
 rolling `dev` pre-release and a `v<version>` tag as a release (`.github/scripts/publish-release.sh`).
 `src/update.rs` has the About line and the daily update check (off by default in local builds; set in
 the About box, kept in `update.json` in the data folder): it only notifies and links, never downloads
-or installs, and never runs on the audio thread; `ModuleExit` waits for a check still running. Keep
-Actions artifact names (Yoink follows them). Never create a version tag or release without asking.
+or installs, and never runs on the audio thread; `ModuleExit` waits for threads still running (checks,
+stats loading): hand any new one to `update::keep`. Keep Actions artifact names (Yoink follows them).
+Never create a version tag or release without asking.
 
 (owner, 2026-12-25) Everything about the update check (on/off, Releases/Dev builds, Check Now
 with its answer, Get it) is in the About dialog, not in the settings, in every one of the owner's

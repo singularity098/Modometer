@@ -165,8 +165,9 @@ How it was done (design choices, not the owner's words; open to change):
   audio thread. The plugin asks for the host's tempo and transport state
   (`IProcessContextRequirements`).
 - Hi-hat pedal (opt-in): `IMidiMapping` maps the profile's pedal CC (`hihat-pedal-cc 4` in
-  `settings.txt`) to the plugin's one parameter, "Hi-hat pedal". When the setting changes the plugin
-  asks the host to read the mapping again (`restartComponent(kMidiCCAssignmentChanged)`).
+  `settings.txt`) to the plugin's one parameter, "Hi-hat pedal". When that changes, by
+  selecting another profile too, the plugin asks the host to read the mapping again
+  (`restartComponent(kMidiCCAssignmentChanged)`).
 
 ### Analysis
 On the saver thread, every couple of seconds (`src/analyze.rs`); results go into the same pending
@@ -233,11 +234,16 @@ Why this over SQLite or JSON:
 - **Compaction**: the saver compacts months older than last month when an instance starts and
   every 6 hours: the month's lines (and any earlier `.gz`) are merged, one line per minute, in
   order, and written to `YYYY-MM.log.gz` (temp file + rename), then the plain log is deleted. It's
-  skipped if the log changed while being read. Nothing appends to such a month, but if a line ever
-  is, it goes to a new plain log next to the `.gz` and readers read both until the next compaction.
+  skipped if the log changed while being read, or if its last line is torn and less than a day old.
+  Instances in one process take turns, and readers never see a month half replaced. If a line is
+  ever added to such a month (nothing does), it goes to a new plain log next to the `.gz` and readers
+  read both until the next compaction.
   Older versions of the plugin don't read `.gz` months.
 - **Robustness**: appends never touch old data; a torn last line (crash, power loss) is skipped, and
   the next save starts on a fresh line.
+- **A save that fails** (a full disk) leaves nothing half-written: the lines that made it are taken
+  back, the minutes stay unsaved and go out with the next autosave, a month at a time. Until then the
+  instance stays on its profile, since switching would lose them.
 - **Several instances or processes on one profile**: each save is one `O_APPEND` write of whole lines,
   so writers never interleave. A minute written by two saves appears twice and readers add them up.
   Each instance picks up the others' saves when it saves.
@@ -245,8 +251,9 @@ Why this over SQLite or JSON:
 - **RAM**: only unsaved minutes and the running totals are kept. Month files are read when the stats
   view needs them, only the months in the selected range.
 - `settings.txt` holds the profile's settings: `retrigger-ms <ms>` and `note <n> <name>` lines. It's
-written atomically (temp file + rename) when changed in the UI; each instance re-reads it when its
-modification time changes (checked at autosave), so instances on one profile agree.
+written atomically (temp file + rename) when changed in the UI, on top of what's in the file
+by then; each instance re-reads it when its modification time changes (checked at autosave), so
+instances on one profile agree.
 
 `totals.cache` keeps each month's total and the byte length it covers (and for compacted months
   the `.gz` size, as `YYYY-MM gz <size> <total>`, which older versions skip), written when an

@@ -13,7 +13,6 @@ use crate::kit;
 use crate::stats;
 
 const ROW_H: f32 = 30.0;
-const MAP_ROWS: usize = 10;
 
 fn ignored() -> Color {
     Color::rgba(240, 150, 170, 200)
@@ -76,15 +75,17 @@ impl Editor {
         ui.regions.push((learn, Action::Learn));
 
         let names: Vec<(u8, String)> = ui.kit.names.iter().map(|(&n, s)| (n, s.clone())).collect();
-        let list = Rect::new(panel.x + 6.0, panel.y + 42.0, panel.w - 12.0, MAP_ROWS as f32 * ROW_H);
-        ui.kit_scroll = ui.kit_scroll.min(names.len().saturating_sub(MAP_ROWS));
+        // Ten rows, more in a taller window.
+        let rows = ((panel.h - 70.0) / ROW_H + 0.01) as usize;
+        let list = Rect::new(panel.x + 6.0, panel.y + 42.0, panel.w - 12.0, rows as f32 * ROW_H);
+        ui.kit_scroll = ui.kit_scroll.min(names.len().saturating_sub(rows));
         if names.is_empty() {
             self.text(c, panel.x + panel.w / 2.0, panel.y + 150.0, "No drums named yet", 15.0, theme::dim(), Align::Center);
             self.text(c, panel.x + panel.w / 2.0, panel.y + 178.0, "Press Learn and hit a pad, or click a hit on the right.", 12.5, theme::faint().with_alpha(110), Align::Center);
             self.text(c, panel.x + panel.w / 2.0, panel.y + 198.0, "Give pads the same name to count them as one drum.", 12.5, theme::faint().with_alpha(110), Align::Center);
         }
         let mut y = list.y;
-        for (note, name) in names.iter().skip(ui.kit_scroll).take(MAP_ROWS) {
+        for (note, name) in names.iter().skip(ui.kit_scroll).take(rows) {
             let r = Rect::new(list.x, y, list.w, ROW_H);
             let hovered = r.contains(ui.mouse) && matches!(ui.overlay, Overlay::None);
             if hovered {
@@ -108,8 +109,8 @@ impl Editor {
             }
             y += ROW_H;
         }
-        if names.len() > MAP_ROWS {
-            let shown = format!("{}–{} of {}", ui.kit_scroll + 1, (ui.kit_scroll + MAP_ROWS).min(names.len()), names.len());
+        if names.len() > rows {
+            let shown = format!("{}–{} of {}", ui.kit_scroll + 1, (ui.kit_scroll + rows).min(names.len()), names.len());
             self.text(c, panel.x + panel.w - 14.0, panel.y + panel.h - 13.0, &shown, 11.0, theme::faint(), Align::Right);
         }
 
@@ -153,9 +154,12 @@ impl Editor {
         self.text(c, back.x + 26.0, back.y + 16.0, "Counter", 14.0, color, Align::Left);
         ui.regions.push((back, Action::ShowCounter));
 
-        let name = ui.snapshot.profile.clone();
+        // Up to the stats' pages, on the right.
+        let x = back.x + back.w + 4.0;
+        let name = self.fit(c, &ui.snapshot.profile, 14.0, self.w() - 228.0 - x - 36.0);
         let nw = self.measure(c, &name, 14.0, 300.0);
-        let r = Rect::new(back.x + back.w + 4.0, 12.0, nw + 36.0, 32.0);
+        let r = Rect::new(x, 12.0, nw + 36.0, 32.0);
+        ui.profile_x = r.x;
         let hovered = r.contains(ui.mouse) && matches!(ui.overlay, Overlay::None);
         if hovered {
             Self::rounded(c, r, 4.0, Some(theme::hover_fill()), None);
@@ -261,17 +265,7 @@ impl Editor {
         self.gradient_text(c, panel.x + panel.w - 24.0, panel.y + 28.0, &heading, 13.5, 240.0, Align::Right);
 
         let field = Rect::new(panel.x + 24.0, panel.y + 48.0, panel.w - 48.0, 38.0);
-        Self::rounded(c, field, 4.0, Some(Color::rgba(0, 0, 0, 120)), Some(Paint::color(theme::hairline())));
-        ui.regions.push((field, Action::Field));
-        let tw = if text.is_empty() {
-            self.text(c, field.x + 12.0, field.y + field.h / 2.0, "Snare, Crash 2, …", 15.0, theme::faint(), Align::Left);
-            0.0
-        } else {
-            self.text(c, field.x + 12.0, field.y + field.h / 2.0, text, 15.0, theme::text(), Align::Left)
-        };
-        let mut caret = Path::new();
-        caret.rect(field.x + 12.0 + tw + 1.0, field.y + 10.0, 1.0, field.h - 20.0);
-        c.fill_path(&caret, &theme::window_gradient(255));
+        self.text_field(c, ui, field, text, "Snare, Crash 2, …");
 
         match error {
             Some(e) => self.text(c, panel.x + 24.0, panel.y + 102.0, e, 12.5, ignored(), Align::Left),

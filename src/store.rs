@@ -25,10 +25,22 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
+use std::time::Duration;
 
 pub const MAX_PROFILE_NAME: usize = 48;
 pub const DEFAULT_PROFILE: &str = "Default";
 const CACHE_FILE: &str = "totals.cache";
+/// A log of a month that's over whose last line is torn is only compacted once it's this old: until
+/// then someone may still be writing that line.
+const TORN_AGE: Duration = Duration::from_secs(86_400);
+
+/// One instance compacts at a time (a host has them all in one process).
+static COMPACTING: Mutex<()> = Mutex::new(());
+/// Held for writing while a compacted month takes its log's place, so a reader (which holds it for
+/// reading) finds the month's notes in one of the two files, not in both or neither.
+static REPLACING: RwLock<()> = RwLock::new(());
 
 /// Velocity bins of [`Detail::drum_vels`] and of the hi-hat pedal: 16 values each.
 pub const BINS: usize = 8;
@@ -498,6 +510,47 @@ pub fn scan_gz(path: &Path, detail: bool, mut f: impl FnMut(&Line)) -> io::Resul
     Ok(())
 }
 
+/// A path for a temporary file to become `path`, not used by any other instance or process.
+fn temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    path.with_file_name(name)
+}
+
+/// Writes a file atomically (temp file + rename), so a reader never sees half of it.
+pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let tmp = temp_path(path);
+    let done = fs::write(&tmp, contents).and_then(|()| fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Appends `text` to a file opened for appending, `len` bytes long: all of it or, if that fails (a
+/// full disk), nothing, so saving it again later doesn't count the lines that made it twice.
+fn append_whole(file: &mut File, len: u64, text: &[u8]) -> io::Result<()> {
+    let mut written = 0;
+    while written < text.len() {
+        let error = match file.write(&text[written..]) {
+            Ok(0) => io::ErrorKind::WriteZero.into(),
+            Ok(n) => {
+                written += n;
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => e,
+        };
+        // Only our own bytes, at the end of the file: not if another writer came after or between.
+        if written > 0 && file.metadata().is_ok_and(|m| m.len() == len + written as u64) {
+            let _ = file.set_len(len);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 // ---- Store and profiles ----
 
 /// The data folder: `$XDG_DATA_HOME/modometer`, else `~/.local/share/modometer`.
@@ -578,8 +631,15 @@ impl Store {
         self.profile_dir(profile).join(month.gz_file_name())
     }
 
+    /// Hold this while reading a month's two files yourself (see [`REPLACING`]), but not around
+    /// [`Self::scan_month`], which takes it.
+    pub fn reading() -> RwLockReadGuard<'static, ()> {
+        REPLACING.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Calls `f` for every line of a month: the compacted part, then the plain log.
     pub fn scan_month(&self, profile: &str, month: Month, detail: bool, mut f: impl FnMut(&Line)) {
+        let _reading = Self::reading();
         let gz = self.gz_path(profile, month);
         if gz.exists() {
             if let Err(e) = scan_gz(&gz, detail, &mut f) {
@@ -591,7 +651,7 @@ impl Store {
 
     /// Appends minutes to their month logs. Each month's lines go out in one `O_APPEND` write, so
     /// several writers (instances, processes) never interleave inside a line.
-    /// Returns the months written.
+    /// Returns the months written. On an error, the months before the one that failed were written.
     pub fn append(&self, profile: &str, minutes: &BTreeMap<i64, MinuteCounts>) -> io::Result<Vec<Month>> {
         let mut by_month: BTreeMap<Month, String> = BTreeMap::new();
         for (&minute, counts) in minutes {
@@ -614,7 +674,7 @@ impl Store {
                     text = format!("\n{text}").into();
                 }
             }
-            file.write_all(text.as_bytes())?;
+            append_whole(&mut file, len, text.as_bytes())?;
         }
         Ok(by_month.into_keys().collect())
     }
@@ -626,6 +686,7 @@ impl Store {
     /// Safe with other writers because nothing appends to a month that's over; still, the log is
     /// only replaced if it didn't change while being read.
     pub fn compact(&self, profile: &str, before: Month) -> io::Result<Vec<(Month, u64, u64)>> {
+        let _one_at_a_time = COMPACTING.lock().unwrap_or_else(PoisonError::into_inner);
         let mut done = Vec::new();
         for month in self.months(profile).into_iter().filter(|&m| m < before) {
             let log = self.month_path(profile, month);
@@ -645,18 +706,25 @@ impl Store {
                     format_line(m, c, &mut text);
                 }
             }
-            let tmp = self.profile_dir(profile).join(format!("{}.tmp{}", month.gz_file_name(), std::process::id()));
-            {
-                let mut enc = flate2::write::GzEncoder::new(File::create(&tmp)?, flate2::Compression::best());
-                enc.write_all(text.as_bytes())?;
-                enc.finish()?.sync_all()?;
-            }
-            // Skip it if the log changed meanwhile (or a torn line was being completed).
-            if fs::metadata(&log).map(|m| m.len()).unwrap_or(0) != len || read != len {
-                let _ = fs::remove_file(&tmp);
+            // A torn last line: leave it if it may still be being written, else a crash left it.
+            if read != len && !meta.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > TORN_AGE)) {
                 continue;
             }
-            fs::rename(&tmp, &gz)?;
+            let tmp = temp_path(&gz);
+            let zipped = File::create(&tmp).and_then(|file| {
+                let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::best());
+                enc.write_all(text.as_bytes())?;
+                enc.finish()?.sync_all()
+            });
+            let _replacing = REPLACING.write().unwrap_or_else(PoisonError::into_inner);
+            // Skip it if the log changed meanwhile.
+            let unchanged = fs::metadata(&log).is_ok_and(|m| m.len() == len);
+            if zipped.is_err() || !unchanged {
+                let _ = fs::remove_file(&tmp);
+                zipped?;
+                continue;
+            }
+            fs::rename(&tmp, &gz).inspect_err(|_| drop(fs::remove_file(&tmp)))?;
             let _ = fs::remove_file(&log);
             done.push((month, total, fs::metadata(&gz)?.len()));
         }
@@ -697,9 +765,7 @@ impl Store {
         }
         let dir = self.profile_dir(profile);
         fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!("{CACHE_FILE}.tmp{}", std::process::id()));
-        fs::write(&tmp, text)?;
-        fs::rename(tmp, dir.join(CACHE_FILE))
+        write_atomic(&dir.join(CACHE_FILE), text)
     }
 }
 
@@ -920,6 +986,77 @@ mod tests {
         assert_eq!(end, fs::metadata(&nov).unwrap().len());
         assert_eq!(store.months(&profile).len(), 2);
         assert_eq!(store.list_profiles(), vec!["Drums".to_string()]);
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    /// `n` months of old logs, each a few hundred lines, and their total hits.
+    fn old_logs(store: &Store, profile: &str, n: u32) -> u64 {
+        let mut minutes = BTreeMap::new();
+        for month in 1..=n {
+            for k in 0..400 {
+                let mut c = MinuteCounts::default();
+                (0..40).for_each(|i| c.add_hit((k as u8).wrapping_mul(7).wrapping_add(i) & 127, 1 + i));
+                minutes.insert(days_from_civil(2020, month, 1) * 1440 + k, c);
+            }
+        }
+        store.append(profile, &minutes).unwrap();
+        minutes.values().map(|c| c.total as u64).sum()
+    }
+
+    fn total_of(store: &Store, profile: &str) -> u64 {
+        let mut total = 0;
+        for m in store.months(profile) {
+            store.scan_month(profile, m, false, |l| total += l.total);
+        }
+        total
+    }
+
+    #[test]
+    fn instances_compacting_together_lose_nothing() {
+        let store = temp_store("compact-race");
+        let before = Month { year: 2021, month: 1 };
+        for round in 0..6 {
+            let profile = store.create_profile(&format!("P{round}")).unwrap();
+            let total = old_logs(&store, &profile, 6);
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(|| {
+                        start.wait();
+                        let _ = store.compact(&profile, before);
+                    });
+                }
+                // Someone reading meanwhile (the stats, or an instance loading) sees every note once.
+                s.spawn(|| {
+                    start.wait();
+                    for _ in 0..10 {
+                        assert_eq!(total_of(&store, &profile), total, "while compacting");
+                    }
+                });
+            });
+            assert_eq!(total_of(&store, &profile), total);
+            let left: Vec<String> = fs::read_dir(store.profile_dir(&profile)).unwrap().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+            assert!(left.iter().all(|n| n.ends_with(".log.gz")), "{left:?}");
+        }
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn a_torn_line_does_not_stop_compaction() {
+        let store = temp_store("compact-torn");
+        let profile = store.create_profile("P").unwrap();
+        let total = old_logs(&store, &profile, 1);
+        let log = store.month_path(&profile, Month { year: 2020, month: 1 });
+        let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(b"2020-01-01T09:0").unwrap();
+        // Just written: someone may still be at it.
+        let before = Month { year: 2021, month: 1 };
+        assert!(store.compact(&profile, before).unwrap().is_empty());
+        // Untouched for long: a crash left it.
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400)).unwrap();
+        assert_eq!(store.compact(&profile, before).unwrap().len(), 1);
+        assert_eq!(total_of(&store, &profile), total);
+        assert!(!log.exists());
         let _ = fs::remove_dir_all(store.root());
     }
 

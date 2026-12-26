@@ -3,7 +3,7 @@
 
 //! Drives the plugin through its VST3 interfaces, as a host would.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -73,6 +73,33 @@ impl IBStreamTrait for Stream {
     }
     unsafe fn tell(&self, pos: *mut int64) -> tresult {
         *pos = *self.pos.borrow() as i64;
+        kResultOk
+    }
+}
+
+/// Counts the host being told to read the MIDI mapping again.
+#[derive(Default)]
+struct Handler {
+    remapped: Cell<u32>,
+}
+
+impl Class for Handler {
+    type Interfaces = (IComponentHandler,);
+}
+
+impl IComponentHandlerTrait for Handler {
+    unsafe fn beginEdit(&self, _id: ParamID) -> tresult {
+        kResultOk
+    }
+    unsafe fn performEdit(&self, _id: ParamID, _value: ParamValue) -> tresult {
+        kResultOk
+    }
+    unsafe fn endEdit(&self, _id: ParamID) -> tresult {
+        kResultOk
+    }
+    unsafe fn restartComponent(&self, flags: int32) -> tresult {
+        assert_eq!(flags, RestartFlags_::kMidiCCAssignmentChanged);
+        self.remapped.set(self.remapped.get() + 1);
         kResultOk
     }
 }
@@ -181,6 +208,10 @@ fn host_round_trip() {
         assert_eq!(processor.process(&mut data), kResultOk);
         assert_eq!(out_l, in_l, "audio must pass through unchanged");
         assert_eq!(out_r, in_r);
+        // Without an input there's nothing to pass through: silence, not what's left in the buffers.
+        (data.numInputs, data.inputs, data.inputEvents) = (0, ptr::null_mut(), ptr::null_mut());
+        assert_eq!(processor.process(&mut data), kResultOk);
+        assert_eq!((&out_l, &out_r), (&vec![0.0; 64], &vec![0.0; 64]));
 
         // State: profile name round trip.
         let stream = ComWrapper::new(Stream::default()).to_com_ptr::<IBStream>().unwrap();
@@ -208,10 +239,14 @@ fn host_round_trip() {
         std::fs::write(store.profile_dir("Drums").join("settings.txt"), "hihat-pedal-cc 4\n").unwrap();
         let component = create(&factory);
         component.initialize(ptr::null_mut());
+        let handler = ComWrapper::new(Handler::default());
+        let handler_ptr = handler.to_com_ptr::<IComponentHandler>().unwrap();
+        assert_eq!(component.cast::<IEditController>().unwrap().setComponentHandler(handler_ptr.as_ptr()), kResultOk);
         let s2 = ComWrapper::new(Stream::default());
         *s2.data.borrow_mut() = b"MODOMETER1\nDrums\n".to_vec();
         let s2 = s2.to_com_ptr::<IBStream>().unwrap();
         assert_eq!(component.setState(s2.as_ptr()), kResultOk);
+        assert_eq!(handler.remapped.get(), 1, "the host must hear that this profile reads the pedal");
         let out = ComWrapper::new(Stream::default());
         let out_ptr = out.to_com_ptr::<IBStream>().unwrap();
         component.getState(out_ptr.as_ptr());
