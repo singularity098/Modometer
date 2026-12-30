@@ -8,7 +8,7 @@ use femtovg::renderer::OpenGl;
 use femtovg::{Align, Baseline, Canvas, Color, Paint, Path};
 
 use super::theme::{self, WithAlpha};
-use super::{Action, Editor, Overlay, Rect, Ui};
+use super::{Action, Editor, Overlay, Rect, Ui, View};
 use crate::kit;
 use crate::stats;
 
@@ -156,7 +156,10 @@ impl Editor {
 
         // Up to the stats' pages, on the right.
         let x = back.x + back.w + 4.0;
-        let name = self.fit(c, &ui.snapshot.profile, 14.0, self.w() - 228.0 - x - 36.0);
+        let limit = self.w() - 228.0;
+        let stats = ui.view == View::Stats;
+        let profile = if stats { &ui.stats_profile } else { &ui.snapshot.profile };
+        let name = self.fit(c, profile, 14.0, limit - x - 36.0);
         let nw = self.measure(c, &name, 14.0, 300.0);
         let r = Rect::new(x, 12.0, nw + 36.0, 32.0);
         ui.profile_x = r.x;
@@ -167,6 +170,12 @@ impl Editor {
         self.text(c, r.x + 12.0, r.y + 16.0, &name, 14.0, theme::text(), Align::Left);
         Self::chevron(c, r.x + 12.0 + nw + 12.0, r.y + 16.0, 3.0, 0, theme::dim());
         ui.regions.push((r, Action::OpenProfiles));
+        // Looking at another profile's stats: what you play still goes to this one.
+        if stats && ui.stats_profile != ui.snapshot.profile {
+            let x = r.x + r.w + 8.0;
+            let recording = self.fit(c, &format!("Recording to {}", ui.snapshot.profile), 12.0, limit - x);
+            self.text(c, x, r.y + 16.0, &recording, 12.0, theme::faint(), Align::Left);
+        }
     }
 
     fn draw_recent(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, panel: Rect) {

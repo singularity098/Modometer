@@ -26,6 +26,7 @@ use baseview::{
 use femtovg::renderer::OpenGl;
 use femtovg::{Align, Baseline, Canvas, Color, FontId, Paint, Path};
 use keyboard_types::{Key, KeyState, NamedKey};
+use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle, XlibWindowHandle};
 
 use crate::kit::{Kind, Kit, RETRIGGER_CHOICES};
 use crate::session::{Cheer, Shared, Snapshot};
@@ -47,6 +48,11 @@ pub struct Options {
     pub page: Option<String>,
     /// The range the stats open on, by name: day, week, month, year, all (preview tool).
     pub span: Option<String>,
+    /// The profile whose stats to show, if not the one that's recording (preview tool).
+    pub stats_of: Option<String>,
+    /// Remember the window's size with the instance whenever it changes, at this content scale. For
+    /// hosts that resize the window without telling the plugin (LV2).
+    pub remember_size: Option<f32>,
 }
 
 /// Window settings to try, best first: multisampled, then plain (some drivers and virtual displays
@@ -63,6 +69,16 @@ pub fn window_settings(w: u32, h: u32) -> Vec<WindowSettings> {
         })
         .map(|gl| base.clone().with_gl_config(gl))
         .collect()
+}
+
+/// The host's X11 window, to embed the editor in.
+pub struct Parent(pub u64);
+
+impl HasWindowHandle for Parent {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let raw = RawWindowHandle::Xlib(XlibWindowHandle::new(self.0 as _));
+        Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -87,6 +103,8 @@ enum Action {
     OpenProfiles,
     CloseOverlay,
     SelectProfile(String),
+    /// Show a profile's stats, whichever profile is recording.
+    ViewProfile(String),
     NewProfile,
     CreateProfile,
     /// The new profile's kind: audio (true) or MIDI.
@@ -198,8 +216,11 @@ struct Ui {
     /// The number of the last load started; the ones before it aren't wanted any more.
     load: Arc<AtomicU64>,
     loading: bool,
-    /// The profile the last load was for.
+    /// The profile the last load was for, and its settings.
     stats_profile: String,
+    stats_kit: Kit,
+    /// The profile picked in the stats view, or none to follow the one that's recording.
+    viewing: Option<String>,
     pace: Arc<Mutex<PaceCache>>,
     history_cache: Arc<Mutex<HistoryCache>>,
     page: Page,
@@ -288,6 +309,8 @@ impl Editor {
             load: Arc::new(AtomicU64::new(0)),
             loading: false,
             stats_profile: String::new(),
+            stats_kit: shared.kit(),
+            viewing: options.stats_of.clone(),
             pace: Arc::new(Mutex::new(None)),
             history_cache: Arc::new(Mutex::new(None)),
             page,
@@ -366,7 +389,14 @@ impl Editor {
 
     fn load_stats(&self, ui: &mut Ui) {
         ui.loading = true;
-        ui.stats_profile = self.shared.profile_name();
+        let recording = self.shared.profile_name();
+        let profile = ui.viewing.clone().unwrap_or_else(|| recording.clone());
+        ui.stats_kit = if profile == recording {
+            self.shared.kit()
+        } else {
+            Kit::load(&self.shared.store().profile_dir(&profile))
+        };
+        ui.stats_profile = profile.clone();
         let number = ui.load.fetch_add(1, Ordering::Relaxed) + 1;
         let latest = Arc::clone(&ui.load);
         let shared = Arc::clone(&self.shared);
@@ -375,13 +405,13 @@ impl Editor {
         let query = ui.query;
         let pace_cache = Arc::clone(&ui.pace);
         let history_cache = Arc::clone(&ui.history_cache);
-        let audio = ui.kit.is_audio();
+        let audio = ui.stats_kit.is_audio();
         update::keep(std::thread::spawn(move || {
             // Clicked on already: only the last one is shown.
             if latest.load(Ordering::Relaxed) != number {
                 return;
             }
-            let loaded = load(&shared, query, audio, &pace_cache, &history_cache);
+            let loaded = load(&shared, &profile, query, audio, &pace_cache, &history_cache);
             // Loads can finish out of order.
             let mut incoming = incoming.lock().unwrap();
             if incoming.as_ref().is_none_or(|(other, _)| *other < number) {
@@ -433,9 +463,11 @@ impl Editor {
                 self.shared.select_profile(&name);
                 ui.kit = self.shared.kit();
                 ui.overlay = Overlay::None;
-                if ui.view == View::Stats {
-                    self.load_stats(ui);
-                }
+            }
+            Action::ViewProfile(name) => {
+                ui.viewing = (name != self.shared.profile_name()).then_some(name);
+                ui.overlay = Overlay::None;
+                self.load_stats(ui);
             }
             Action::NewProfile => {
                 ui.overlay = Overlay::NewProfile { text: String::new(), error: None, audio: false };
@@ -454,7 +486,11 @@ impl Editor {
                 ui.view = View::Stats;
                 self.load_stats(ui);
             }
-            Action::ShowCounter => ui.view = View::Counter,
+            Action::ShowCounter => {
+                ui.view = View::Counter;
+                // The stats open on the recording profile again.
+                ui.viewing = None;
+            }
             Action::Span(span) => {
                 // Stay where you're looking; a second click goes back to now.
                 let today = chrono::Local::now().date_naive();
@@ -531,9 +567,6 @@ impl Editor {
                     ui.overlay = Overlay::None;
                     ui.kit = self.shared.kit();
                     ui.profiles = list_profiles(&self.shared);
-                    if ui.view == View::Stats {
-                        self.load_stats(ui);
-                    }
                 }
                 Err(e) => *error = Some(e),
             }
@@ -844,10 +877,14 @@ impl Editor {
         }
     }
 
+    /// The profile list: on the stats view it picks whose stats to show, elsewhere the profile
+    /// that's recording.
     fn draw_profiles(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, scroll: &mut usize) {
+        let stats = ui.view == View::Stats;
         // Click outside closes.
         ui.regions.push((Rect::new(0.0, 0.0, self.w(), self.h()), Action::CloseOverlay));
-        let current = ui.snapshot.profile.clone();
+        let recording = ui.snapshot.profile.clone();
+        let current = if stats { ui.stats_profile.clone() } else { recording.clone() };
         let item_h = 32.0;
         let max_items = 10usize;
         let n = ui.profiles.len();
@@ -869,16 +906,27 @@ impl Editor {
                 c.fill_path(&p, &theme::window_gradient(255));
             }
             let color = if selected { theme::text() } else { theme::text().with_alpha(170) };
-            let fitted = self.fit(c, &name, 14.0, r.w - if audio { 84.0 } else { 40.0 });
+            let tag = match (audio, stats && name == recording) {
+                (true, true) => "audio · recording",
+                (true, false) => "audio",
+                (false, true) => "recording",
+                (false, false) => "",
+            };
+            let tag_w = if tag.is_empty() { 0.0 } else { self.measure(c, tag, 11.5, 300.0) + 12.0 };
+            let fitted = self.fit(c, &name, 14.0, r.w - 40.0 - tag_w);
             self.text(c, r.x + 28.0, r.y + r.h / 2.0, &fitted, 14.0, color, Align::Left);
-            if audio {
-                self.text(c, r.x + r.w - 12.0, r.y + r.h / 2.0, "audio", 11.5, theme::faint(), Align::Right);
+            if !tag.is_empty() {
+                self.text(c, r.x + r.w - 12.0, r.y + r.h / 2.0, tag, 11.5, theme::faint(), Align::Right);
             }
-            ui.regions.push((r, Action::SelectProfile(name)));
+            ui.regions.push((r, if stats { Action::ViewProfile(name) } else { Action::SelectProfile(name) }));
             y += item_h;
         }
         Self::hline(c, panel.x + 10.0, panel.x + panel.w - 10.0, y + 2.0, theme::hairline());
         let r = Rect::new(panel.x + 4.0, y + 5.0, panel.w - 8.0, item_h);
+        if stats {
+            self.text(c, r.x + 14.0, r.y + r.h / 2.0, "Only changes whose stats you see", 12.0, theme::faint(), Align::Left);
+            return;
+        }
         let hovered = r.contains(ui.mouse);
         if hovered {
             Self::rounded(c, r, 4.0, Some(theme::hover_fill()), None);
@@ -1103,10 +1151,11 @@ impl Editor {
         let w = self.w();
         // Top bar: back, profile, pages.
         self.top_bar(c, ui);
-        let kit_page = if ui.kit.is_drums() { "Kit" } else { "Keys" };
-        let audio = ui.kit.is_audio();
-        let mut x = w - 16.0;
+        let kit_page = if ui.stats_kit.is_drums() { "Kit" } else { "Keys" };
+        let audio = ui.stats_kit.is_audio();
         // An audio profile only has the history page, so it needs no tabs.
+        let page_shown = if audio { Page::History } else { ui.page };
+        let mut x = w - 16.0;
         for (page, name) in [(Page::Kit, kit_page), (Page::Rhythm, "Rhythm"), (Page::History, "History")].into_iter().filter(|_| !audio) {
             x -= 68.0;
             self.button(c, ui, Rect::new(x, 12.0, 68.0, 32.0), name, ui.page == page, Action::Page(page));
@@ -1163,10 +1212,10 @@ impl Editor {
         c.save();
         c.set_global_alpha(loading_alpha);
         if let Some(stats) = ui.stats.take() {
-            match ui.page {
+            match page_shown {
                 Page::History => self.draw_history(c, ui, &stats),
                 Page::Rhythm => self.draw_rhythm(c, ui, &stats),
-                Page::Kit if ui.kit.is_drums() => self.draw_kit_stats(c, ui, &stats),
+                Page::Kit if ui.stats_kit.is_drums() => self.draw_kit_stats(c, ui, &stats),
                 Page::Kit => self.draw_keys_stats(c, ui, &stats),
             }
             ui.stats = Some(stats);
@@ -1303,16 +1352,17 @@ impl Editor {
         }
         ui.snapshot = self.shared.snapshot();
         ui.kit = self.shared.kit();
-        // An audio profile has no drums view and only the history page.
-        if ui.kit.is_audio() {
-            if ui.view == View::Kit {
-                ui.view = View::Counter;
-            }
-            ui.page = Page::History;
+        // An audio profile has no drums view.
+        if ui.kit.is_audio() && ui.view == View::Kit {
+            ui.view = View::Counter;
         }
         // The host can switch profiles too (it restored an earlier state, say).
-        if ui.view == View::Stats && ui.stats_profile != ui.snapshot.profile {
+        if ui.view == View::Stats && ui.stats_profile != *ui.viewing.as_ref().unwrap_or(&ui.snapshot.profile) {
             self.load_stats(ui);
+        }
+        // The recording profile's settings can change while its stats show.
+        if ui.stats_profile == ui.snapshot.profile {
+            ui.stats_kit = ui.kit.clone();
         }
         // A new celebration sparkles (a busier minute than the last busiest doesn't again).
         let kind = |c: &Option<Cheer>| match c {
@@ -1459,7 +1509,15 @@ impl WindowHandler for Editor {
         self.render()
     }
 
-    fn resized(&self, _new_size: WindowSize) -> Result<(), HandlerError> {
+    fn resized(&self, new_size: WindowSize) -> Result<(), HandlerError> {
+        if let Some(scale) = self.options.remember_size {
+            let (w, h) = (new_size.physical.width as f32 / scale, new_size.physical.height as f32 / scale);
+            // Not a size that's only passing (some hosts start from a tiny window), nor one too
+            // small to open with.
+            if crate::session::clamp_size(w, h).0 <= w + 1.0 && crate::session::clamp_size(w, h).1 <= h + 1.0 {
+                self.shared.set_editor_size(w, h);
+            }
+        }
         self.ctx.request_redraw();
         Ok(())
     }
@@ -1559,12 +1617,17 @@ impl WindowHandler for Editor {
     }
 }
 
-/// Works out the stats and the history of the current profile. `pace_cache` and `history_cache` keep
+/// Works out the stats and the history of a profile, with its unsaved minutes if it's the one that's
+/// recording. `pace_cache` and `history_cache` keep
 /// what changes slowly.
-fn load(shared: &Shared, query: Query, audio: bool, pace_cache: &Mutex<PaceCache>, history_cache: &Mutex<HistoryCache>) -> Loaded {
+#[allow(clippy::too_many_arguments)]
+fn load(shared: &Shared, profile: &str, query: Query, audio: bool, pace_cache: &Mutex<PaceCache>, history_cache: &Mutex<HistoryCache>) -> Loaded {
     let mut tries = 3;
     loop {
-        let (profile, pending, mark) = shared.unsaved();
+        let (recording, mut pending, mark) = shared.unsaved();
+        if recording != profile {
+            pending.clear();
+        }
         let now = crate::store::now_minute();
         let cached = pace_cache.lock().unwrap().clone();
         let pace = match cached {
@@ -1572,16 +1635,16 @@ fn load(shared: &Shared, query: Query, audio: bool, pace_cache: &Mutex<PaceCache
             _ if audio => Some(60.0),
             Some((p, at, pace)) if p == profile && now - at < PACE_MAX_AGE => pace,
             _ => {
-                let pace = stats::pace(shared.store(), &profile, &pending);
-                *pace_cache.lock().unwrap() = Some((profile.clone(), now, pace));
+                let pace = stats::pace(shared.store(), profile, &pending);
+                *pace_cache.lock().unwrap() = Some((profile.to_string(), now, pace));
                 pace
             }
         };
-        let s = stats::compute(shared.store(), &profile, query, &pending, pace);
+        let s = stats::compute(shared.store(), profile, query, &pending, pace);
         let cached = history_cache.lock().unwrap().clone().filter(|(p, at, _)| *p == profile && at.elapsed() < HISTORY_MAX_AGE);
         let history = match &cached {
             Some((_, _, h)) => Arc::clone(h),
-            None => Arc::new(History::compute(shared.store(), &profile, &pending, pace)),
+            None => Arc::new(History::compute(shared.store(), profile, &pending, pace)),
         };
         // An autosave just now can put the unsaved minutes in the logs too: look again.
         tries -= 1;
@@ -1589,7 +1652,7 @@ fn load(shared: &Shared, query: Query, audio: bool, pace_cache: &Mutex<PaceCache
             continue;
         }
         if cached.is_none() {
-            *history_cache.lock().unwrap() = Some((profile, Instant::now(), Arc::clone(&history)));
+            *history_cache.lock().unwrap() = Some((profile.to_string(), Instant::now(), Arc::clone(&history)));
         }
         return (s, history);
     }
@@ -1691,11 +1754,37 @@ mod tests {
                     shared.save();
                 });
                 start.wait();
-                load(&shared, query, false, &Mutex::new(None), &Mutex::new(None))
+                load(&shared, crate::store::DEFAULT_PROFILE, query, false, &Mutex::new(None), &Mutex::new(None))
             });
             assert_eq!(stats.total, round * 300);
             assert_eq!(history.days.values().sum::<u64>(), round * 300);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stats_of_another_profile_leave_the_recording_one_alone() {
+        let dir = std::env::temp_dir().join(format!("modometer-ui-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Shared::new(crate::store::Store::new(dir.clone()));
+        let now = crate::store::now_minute() as u32;
+        let query = Query { span: Span::All, offset: 0 };
+        let (pace, history) = (Mutex::new(None), Mutex::new(None));
+        let total = |profile: &str| {
+            let (stats, history) = load(&shared, profile, query, false, &pace, &history);
+            assert_eq!(history.days.values().sum::<u64>(), stats.total);
+            stats.total
+        };
+        shared.create_profile("Drums").unwrap();
+        (0..7).for_each(|_| shared.record_hit(now, 38, 90));
+        shared.create_profile("Keys").unwrap();
+        // Unsaved notes belong to the recording profile only.
+        (0..3).for_each(|_| shared.record_hit(now, 60, 90));
+        assert_eq!((total("Drums"), total("Keys"), total("Drums")), (7, 3, 7));
+        assert_eq!(shared.profile_name(), "Keys");
+        shared.record_hit(now, 60, 90);
+        shared.save();
+        assert_eq!((total("Drums"), shared.snapshot().total), (7, 4));
         let _ = std::fs::remove_dir_all(dir);
     }
 

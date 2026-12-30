@@ -5,7 +5,7 @@ record new decisions here.
 
 ## Owner's requirements
 
-- VST3 plugin written in Rust. (LV2 was asked for, then dropped for now.)
+- VST3 plugin written in Rust. (LV2 was asked for, then dropped; asked for again and added 2026-12-30.)
 - Gorgeous dark theme by default. Very dark background, thin classy font, pale pink/purple gradient
   text, borrowing visual styling from Xythos.
 - Extremely light on CPU and memory.
@@ -28,7 +28,7 @@ record new decisions here.
   Reaper it goes in the track's Input FX chain, which only sees live input (README, "Counting only
   what you play").
 - **Platform and host**: Linux and Reaper for now.
-- **Format**: VST3 only; LV2 skipped for now.
+- **Format**: VST3, and LV2 since 2026-12-30.
 - **About** (owner, 2026-12-21): Lunar Magma is the name this software is published under. Clicking the
   logo on the counter opens an About box with the version, Lunar Magma's logo in our gradient and the license.
 - **License**: MIT. Because of this the plugin uses the MIT-licensed `vst3` crate with its own small
@@ -139,6 +139,21 @@ How it was done (design choices, not the owner's words; open to change):
   bucket as bars): the calendar shows the days, All the weeks of every year, "when you play" the
   hours. Bars are left only in lists that compare lengths: share per drum, and chords.
 
+## Owner's requests (2026-12-30, LV2 and other profiles' stats)
+
+- **An LV2 version** too.
+- **Stats of other profiles**: the stats can show a profile other than the selected one, without
+  changing which one is recording.
+
+How it was done (design choices, open to change):
+- The profile menu on the stats view picks whose stats to show; "Recording to ..." shows beside it
+  when that's another profile. Leaving the stats goes back to following the recording profile. New
+  profiles are made from the counter or Drums, where the menu still picks the one that records.
+- Another profile's stats come from its logs, so notes another instance is recording show up once
+  it saves (within 30 s). Its settings (drum names, audio or MIDI) are read when its stats load.
+- Both formats are built from the same library and installed side by side. An LV2 instance and a
+  VST3 instance save the same state text and share the profiles.
+
 ## Design
 
 ### Plugin
@@ -168,6 +183,20 @@ How it was done (design choices, not the owner's words; open to change):
   `settings.txt`) to the plugin's one parameter, "Hi-hat pedal". When that changes, by
   selecting another profile too, the plugin asks the host to read the mapping again
   (`restartComponent(kMidiCCAssignmentChanged)`).
+
+### LV2
+`src/lv2`, on its own declarations of LV2's C interface (no crate); `resources/lv2` describes the
+plugin to hosts, with the version filled in by `scripts/bundle.sh`. The URI,
+`https://github.com/singularity098/modometer`, identifies the plugin in projects: never change it.
+Where it differs from the VST3:
+- It has a MIDI output, since LV2 hosts don't pass MIDI around a plugin. MIDI events are copied there
+  byte for byte, SysEx included.
+- The hi-hat pedal's CC comes with the notes, so there's no parameter. Tempo and transport come as
+  `time:Position` events.
+- The editor (`ui:X11UI`) needs `instance-access` and `ui:parent`. Its window follows the parent's
+  size, which is how it learns it was resized; hosts needn't call `ui:resize`.
+- LV2 has no call before the library is unloaded, so opening the editor keeps the library loaded
+  (`RTLD_NODELETE`) for threads that are still running.
 
 ### Analysis
 On the saver thread, every couple of seconds (`src/analyze.rs`); results go into the same pending
@@ -327,4 +356,5 @@ Times are stored in UTC and shown in local time, so DST changes and travel stay 
   does CC 4 still reach the drum plugin after Modometer?
 - The played-tempo and timing settings are tuned on made-up grooves; check them against real
   playing (tempo octave, how strict the 0.2-step "steady rhythm" threshold is).
-- LV2, other hosts and platforms, if wanted later.
+- LV2 in Reaper: tested so far in jalv only. Does Reaper give the editor `instance-access`?
+- Other hosts and platforms, if wanted later.

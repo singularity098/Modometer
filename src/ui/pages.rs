@@ -241,7 +241,7 @@ impl Editor {
         ));
 
         // The trend takes the room the drums below don't need.
-        let drums = ui.kit.is_drums();
+        let drums = ui.stats_kit.is_drums();
         let rows_h = if drums { 100.0 + self.extra().1 * 0.4 } else { 0.0 };
         let area = Rect::new(p.x + 60.0, p.y + 82.0, p.w - 74.0, p.h - 182.0 - rows_h);
         Self::hline(c, area.x, area.x + area.w, area.y + area.h, theme::hairline());
@@ -290,7 +290,7 @@ impl Editor {
             .offsets
             .iter()
             .filter(|(_, (n, _))| *n >= MIN_SAMPLES * 4)
-            .map(|(&note, &(n, sum))| (ui.kit.drum_label(note), n, sum as f64 / n as f64 / 10.0))
+            .map(|(&note, &(n, sum))| (ui.stats_kit.drum_label(note), n, sum as f64 / n as f64 / 10.0))
             .collect();
         if rows.is_empty() {
             self.text(c, p.x + 14.0, y + 22.0, "Not enough measured per drum yet.", 12.0, theme::faint().with_alpha(110), Align::Left);
@@ -412,7 +412,7 @@ impl Editor {
             Some((note, r)) => {
                 let rate = r as f64 / 10.0;
                 self.gradient_text(c, p.x + 14.0, p.y + 44.0, &format!("16ths at {:.0} BPM", sixteenths_bpm(rate)), 18.0, 180.0, Align::Left);
-                let who = if ui.kit.is_drums() { ui.kit.drum_label(note) } else { "notes".to_string() };
+                let who = if ui.stats_kit.is_drums() { ui.stats_kit.drum_label(note) } else { "notes".to_string() };
                 self.text(c, p.x + 14.0, p.y + 66.0, &format!("{who}, {rate:.1} hits a second"), 12.0, theme::dim(), Align::Left);
                 ui.tips.push((Rect::new(p.x, p.y, p.w, 74.0), "Top speed: the fastest eight hits in a row\non one drum".into()));
             }
@@ -429,14 +429,14 @@ impl Editor {
 
     fn draw_balance(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, stats: &Stats, p: Rect) {
         self.panel(c, p, "Balance");
-        let roles = ui.kit.roles();
+        let roles = ui.stats_kit.roles();
         let total = stats.total.max(1) as f64;
         let mut by_role = [0u64; 7];
         let (mut ride, mut hat) = (0u64, 0u64);
         for n in 0..128usize {
             let hits = stats.notes[n];
             by_role[roles[n] as usize] += hits;
-            let name = ui.kit.name(n as u8).map(str::to_lowercase);
+            let name = ui.stats_kit.name(n as u8).map(str::to_lowercase);
             let is_ride = match &name {
                 Some(name) => name.contains("ride"),
                 None => matches!(n, 51 | 53 | 59),
@@ -464,7 +464,7 @@ impl Editor {
 
     fn draw_pedal(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, stats: &Stats, p: Rect) {
         self.panel(c, p, "Hi-hat pedal");
-        let roles = ui.kit.roles();
+        let roles = ui.stats_kit.roles();
         let chicks: u64 = (0..128).filter(|&n| roles[n] == Role::HatPedal).map(|n| stats.notes[n]).sum();
         if chicks > 0 {
             self.text(c, p.x + p.w - 14.0, p.y + 18.0, &format!("{} pedal hits", commas(chicks)), 11.5, theme::faint(), Align::Right);
@@ -472,7 +472,7 @@ impl Editor {
         let bins = stats.detail.pedal;
         let measured: u32 = bins.iter().sum();
         if measured == 0 {
-            let (a, b) = if ui.kit.pedal_cc == 0 {
+            let (a, b) = if ui.stats_kit.pedal_cc == 0 {
                 ("Turn on Hi-hat pedal under Drums", "to see how open you play the hats.")
             } else {
                 ("No hi-hat hits with the pedal read yet", "Play the hats with the pedal connected.")
@@ -631,7 +631,7 @@ impl Editor {
     /// A day per cell and a week per column, with the range shown outlined. Click a day or a
     /// month's name to go there.
     fn draw_calendar(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, history: &History, today: NaiveDate, weeks: i64) {
-        let audio = ui.kit.is_audio();
+        let audio = ui.stats_kit.is_audio();
         let first_of = |last: NaiveDate| stats::monday_of(last) - Duration::weeks(weeks - 1);
         let range = ui.query.days(today);
         // It stays put while you look around in it; a range further back gets its own year.
@@ -688,7 +688,7 @@ impl Editor {
     /// All time, once that's more than the calendar holds: a year per row and a week per cell.
     /// Click a week or a year to go there.
     fn draw_years(&self, c: &mut Canvas<OpenGl>, ui: &mut Ui, history: &History, today: NaiveDate) {
-        let audio = ui.kit.is_audio();
+        let audio = ui.stats_kit.is_audio();
         let weeks = history.weeks();
         let last = today.iso_week().year();
         let first = weeks.keys().next().map_or(last, |d| d.iso_week().year()).max(last - 6);
@@ -790,7 +790,7 @@ impl Editor {
             }
         };
         self.gradient_text(c, p.x + p.w - 14.0, p.y + 18.0, &note, 13.0, 200.0, Align::Right);
-        let audio = ui.kit.is_audio();
+        let audio = ui.stats_kit.is_audio();
         let area = Rect::new(p.x + 44.0, p.y + 36.0, p.w - 56.0, p.h - 58.0);
         if day {
             self.heat(c, ui, area, &slices(&stats.hour_slots), &|slot, h| {
@@ -843,7 +843,7 @@ impl Editor {
 
 /// The line above the calendar, over all time: streaks, days played and personal bests.
 fn records(history: &History, ui: &Ui, today: NaiveDate) -> Vec<(String, Option<(String, String)>)> {
-    let audio = ui.kit.is_audio();
+    let audio = ui.stats_kit.is_audio();
     let mut parts = Vec::new();
     match history.current_streak(today) {
         Some(s) => parts.push((format!("Streak {}", plural(s.days() as usize, "day")), None)),
@@ -880,7 +880,7 @@ struct Row {
 
 /// The review's lines, the ones with something to say (eight at most).
 fn review_rows(s: &Stats, ui: &Ui) -> Vec<Row> {
-    let audio = ui.kit.is_audio();
+    let audio = ui.stats_kit.is_audio();
     let mut rows = Vec::new();
     let mut add = |label, value: String, tip: Option<String>| rows.push(Row { label, value, tip });
     if !audio {
@@ -921,8 +921,8 @@ fn review_rows(s: &Stats, ui: &Ui) -> Vec<Row> {
     if let Some((m, n)) = s.busiest.filter(|_| !audio) {
         add("Busiest minute", amount(audio, n), Some(format!("{}\n{}", minute_label(m, "%a %-d %b %Y, %H:%M"), amount(audio, n))));
     }
-    if ui.kit.is_drums() {
-        if let Some((name, n)) = ui.kit.drum_counts(&s.notes).into_iter().filter(|(n, _)| n != "Other").max_by_key(|(_, n)| *n) {
+    if ui.stats_kit.is_drums() {
+        if let Some((name, n)) = ui.stats_kit.drum_counts(&s.notes).into_iter().filter(|(n, _)| n != "Other").max_by_key(|(_, n)| *n) {
             add("Favourite drum", name, Some(format!("{}\n{:.0}% of your hits", amount(audio, n), n as f64 / s.total.max(1) as f64 * 100.0)));
         }
     } else if !audio {

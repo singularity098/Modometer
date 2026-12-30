@@ -3,7 +3,7 @@ name = "modometer"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "A VST3 plugin that counts every MIDI note you play"
+description = "A VST3 and LV2 plugin that counts every MIDI note you play"
 publish = false
 
 [lib]
@@ -15,6 +15,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 femtovg = { version = "0.28", default-features = false, features = ["textlayout"] }
 flate2 = "1"
 keyboard-types = "0.8.3"
+libc = "0.2"
 raw-window-handle = "0.6.2"
 rtrb = "0.4"
 # The update check (build.json of a release).

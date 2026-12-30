@@ -1,6 +1,6 @@
 ![Modometer](resources/branding/banner.svg)
 
-A VST3 plugin for Linux, by Lunar Magma, that counts every note you play, forever.
+A VST3 and LV2 plugin for Linux, by Lunar Magma, that counts every note you play, forever.
 
 ![Modometer](docs/images/counter.png)
 
@@ -13,6 +13,7 @@ A VST3 plugin for Linux, by Lunar Magma, that counts every note you play, foreve
 - **Drum map**: name your pads ("Snare", "Crash 2", anything) with **Learn**, per profile, and see
   hits per drum in the stats.
 - Changes nothing: audio passes through bit for bit, and MIDI goes on to the next plugin untouched.
+- **Any profile's stats**: look at another profile's stats while this one keeps recording.
 - **History**: a calendar heatmap of every day you played. Click a day, month or year to see it:
   when you played, and that range in review (time, days, sessions, your busiest day and minute).
   Your streaks and personal bests are always in view.
@@ -104,6 +105,10 @@ say what each drum is; unnamed notes count by their General MIDI meaning.
 
 ## The stats pages
 
+The stats open on the profile that's recording. Click its name at the top to see another profile's:
+that only changes what you're looking at, and your playing still goes to the recording profile, named
+beside it. To change which profile records, use the profile menu on the counter screen.
+
 Pick a range (**Day**, **Week**, **Month**, **Year** or **All**) and step through it with the arrows,
 or click the calendar. Changing the range keeps you at the date you're looking at; click the selected
 one again to go back to now. Hover over anything for the numbers.
@@ -155,9 +160,13 @@ pace. Very slow, sparse playing will read a little low.
 To get a build without compiling (no GitHub account needed), download the `.tar.gz` of the
 [latest release](https://github.com/singularity098/modometer/releases/latest), or of the
 [development build](https://github.com/singularity098/modometer/releases/tag/dev) of the newest
-code. Extract it and copy `Modometer.vst3` into
-`~/.vst3` (delete an older `Modometer.vst3`, or `MIDI-Counter.vst3` from before the rename, there,
-if any). It needs glibc 2.35 or newer (Ubuntu 22.04 and later, and most current distros).
+code. Extract it and copy `Modometer.vst3` into `~/.vst3`, or `Modometer.lv2` into `~/.lv2` (delete
+an older one there first, and `MIDI-Counter.vst3` from before the rename, if any). It needs glibc 2.35 or newer (Ubuntu 22.04 and later, and most current distros).
+
+The two formats do the same and share your profiles, so one is enough: pick the VST3 unless your host
+does better with LV2. A track with both counts every note twice, and a project keeps using the format
+it was saved with. The LV2's window needs a host that runs it in the same process as the plugin (LV2's
+"instance access"), on X11.
 
 Once a day the plugin's window looks whether there's a newer build and shows a notice that opens
 its release page; click the logo to turn that off or to include development builds. It never
@@ -169,8 +178,8 @@ To build it yourself you need Rust (stable); X11 and OpenGL are loaded at run ti
 ./scripts/bundle.sh --install
 ```
 
-This builds `target/bundle/Modometer.vst3` and copies it to `~/.vst3`, replacing an older
-build (and removing `MIDI-Counter.vst3` from before the rename). Rescan plugins in Reaper.
+This builds `Modometer.vst3` and `Modometer.lv2` in `target/bundle` and copies them to `~/.vst3` and
+`~/.lv2`, replacing older builds (and removing `MIDI-Counter.vst3` from before the rename). Rescan plugins in Reaper.
 
 ## Your data
 
@@ -222,7 +231,8 @@ cargo run --example preview
 
 `preview` opens the window on its own with made-up data (`--stats` or `--kit` to start on the stats
 or drums view, `--page history|rhythm|kit` for a stats page, `--span day|week|month|year|all` for its
-range, `--profile Drums` for the drum kit,
+range, `--stats-of Drums` for the stats of a profile that isn't recording, `--profile Drums` for the
+drum kit,
 `--profile Bass` for an audio profile, `--size 1200x500` for another window size,
 `--screenshot file.png` to save a frame and exit).
 

@@ -1,5 +1,5 @@
 # Builds and tests the plugin on every push and pull request, and uploads
-# "Modometer.vst3" as a downloadable artifact of the run, named
+# "Modometer.vst3" and "Modometer.lv2" as a downloadable artifact of the run, named
 # Modometer-<version>-linux-x86_64 (<App>-<version>-<platform>-<architecture>).
 name: Build
 
@@ -29,7 +29,7 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      - name: Build the VST3 bundle
+      - name: Build the VST3 and LV2 bundles
         run: ./scripts/bundle.sh
 
       - name: Version
@@ -67,7 +67,7 @@ jobs:
         with:
           path: artifacts
       - name: Pack
-        # The artifact holds the bundle, without its library's executable bit
+        # The artifact holds the bundles, without their libraries' executable bit
         run: |
           mkdir dist
           for dir in artifacts/Modometer-*; do
@@ -79,8 +79,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           APP_NAME: Modometer
-          APP_NOTES: Extract into ~/.vst3, then rescan plugins in your DAW.
+          APP_NOTES: Extract, then copy Modometer.vst3 into ~/.vst3 or Modometer.lv2 into ~/.lv2 (one is enough) and rescan plugins in your DAW.
         run: |
           APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           export APP_VERSION
-          .github/scripts/publish-release.sh "Linux (VST3, x86_64)=dist/*.tar.gz"
+          .github/scripts/publish-release.sh "Linux (VST3 and LV2, x86_64)=dist/*.tar.gz"

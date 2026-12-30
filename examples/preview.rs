@@ -9,6 +9,7 @@
 //! cargo run --example preview -- --page rhythm      # a stats page: history, rhythm or kit
 //! cargo run --example preview -- --span year        # the stats' range: day, week, month, year, all
 //! cargo run --example preview -- --profile Drums    # start on the drum kit profile
+//! cargo run --example preview -- --stats-of Drums   # another profile's stats than the recording one's
 //! cargo run --example preview -- --kit              # drums view
 //! cargo run --example preview -- --profile Bass     # an audio profile (time played)
 //! cargo run --example preview -- --about            # the About box
@@ -159,7 +160,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let screenshot = arg("--screenshot").map(Into::into);
-    let start_in_stats = args.iter().any(|a| a == "--stats") || arg("--page").is_some() || arg("--span").is_some();
+    let start_in_stats = args.iter().any(|a| a == "--stats") || arg("--page").is_some() || arg("--span").is_some() || arg("--stats-of").is_some();
     let start_in_kit = args.iter().any(|a| a == "--kit");
     let start_in_about = args.iter().any(|a| a == "--about");
     let root = std::env::var_os("MODOMETER_DATA_DIR")
@@ -226,7 +227,7 @@ fn main() {
         });
     }
 
-    let options = Options { screenshot, start_in_stats, start_in_kit, start_in_about, page: arg("--page"), span: arg("--span") };
+    let options = Options { screenshot, start_in_stats, start_in_kit, start_in_about, page: arg("--page"), span: arg("--span"), stats_of: arg("--stats-of"), ..Options::default() };
     let (w, h) = arg("--size")
         .and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
         .unwrap_or((800, 450));

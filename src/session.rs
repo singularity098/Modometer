@@ -48,6 +48,8 @@ pub const EDITOR_SIZE: (f32, f32) = (800.0, 450.0);
 pub const RECENT: usize = 10;
 /// How often months that are over get compacted.
 const COMPACT_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// What a saved instance state starts with.
+const STATE_MAGIC: &[u8] = b"MODOMETER1\n";
 /// Hi-hat pedal position not known.
 pub const NO_PEDAL: u8 = 255;
 /// History needed (days played) before a best day or minute is celebrated.
@@ -95,6 +97,12 @@ impl Default for Guard {
 }
 
 impl Guard {
+    /// Sets the host's tempo, which only counts while its transport plays.
+    pub fn set_host_tempo(&mut self, playing: bool, bpm: f64) {
+        let ok = playing && bpm.is_finite() && bpm > 0.0;
+        self.host_bpm_x10 = if ok { (bpm * 10.0).round().min(9990.0) as u16 } else { 0 };
+    }
+
     /// Forgets old hits (the sample clock stopped); the analysis starts afresh too.
     pub fn reset(&mut self) {
         let (epoch, pedal) = (self.epoch.wrapping_add(1), self.pedal);
@@ -507,6 +515,49 @@ impl Shared {
     /// Sets a 16:9 size, `zoom` times the default.
     pub fn set_zoom(&self, zoom: f32) {
         self.set_editor_size(EDITOR_SIZE.0 * zoom, EDITOR_SIZE.1 * zoom);
+    }
+
+    /// The instance's state as the host saves it: the profile's name, then the editor's size as
+    /// "key value" lines. VST3 and LV2 keep the same text.
+    pub fn save_state(&self) -> Vec<u8> {
+        let mut bytes = STATE_MAGIC.to_vec();
+        bytes.extend_from_slice(self.profile_name().as_bytes());
+        bytes.push(b'\n');
+        // The editor's size: a zoom for a 16:9 size (which older versions read too), and the size
+        // itself for any other shape.
+        let zoom = self.zoom();
+        let (w, h) = self.editor_size();
+        let wide = (w / EDITOR_SIZE.0 - h / EDITOR_SIZE.1).abs() > 0.002;
+        if (zoom - 1.0).abs() > 0.001 || wide {
+            bytes.extend_from_slice(format!("zoom {zoom:.3}\n").as_bytes());
+        }
+        if wide {
+            bytes.extend_from_slice(format!("size {w:.0} {h:.0}\n").as_bytes());
+        }
+        bytes
+    }
+
+    /// Restores what [`Self::save_state`] gave; anything else is ignored.
+    pub fn load_state(&self, bytes: &[u8]) {
+        let Some(bytes) = bytes.strip_prefix(STATE_MAGIC) else { return };
+        // The profile name, then optional "key value" lines (older versions wrote only the name).
+        let text = String::from_utf8_lossy(bytes);
+        let mut lines = text.lines();
+        let name = lines.next().unwrap_or("").trim();
+        if !name.is_empty() {
+            self.select_profile(name);
+        }
+        for line in lines {
+            if let Some(z) = line.strip_prefix("zoom ").and_then(|z| z.trim().parse::<f32>().ok()) {
+                self.set_zoom(z);
+            }
+            // Written after the zoom, so it wins (versions before free resizing read the zoom).
+            if let Some((w, h)) = line.strip_prefix("size ").and_then(|s| s.trim().split_once(' ')) {
+                if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
+                    self.set_editor_size(w, h);
+                }
+            }
+        }
     }
 
     fn apply_kit(&self, kit: &Kit) {

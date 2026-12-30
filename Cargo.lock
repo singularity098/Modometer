@@ -562,6 +562,7 @@ dependencies = [
  "femtovg",
  "flate2",
  "keyboard-types",
+ "libc",
  "raw-window-handle",
  "rtrb",
  "serde",

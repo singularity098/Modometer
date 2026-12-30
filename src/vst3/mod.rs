@@ -35,7 +35,6 @@ pub const PLUGIN_NAME: &str = "Modometer";
 pub const VENDOR: &str = "Lunar Magma";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const URL: &str = "https://github.com/singularity098/modometer";
-const STATE_MAGIC: &[u8] = b"MODOMETER1\n";
 
 pub fn copy_cstring(src: &str, dst: &mut [c_char]) {
     let n = src.len().min(dst.len().saturating_sub(1));
@@ -194,45 +193,13 @@ impl IComponentTrait for Modometer {
 
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
         let Some(bytes) = read_stream(state, 4096) else { return kInvalidArgument };
-        if let Some(name) = bytes.strip_prefix(STATE_MAGIC) {
-            // The profile name, then optional "key value" lines (older versions wrote only the name).
-            let text = String::from_utf8_lossy(name);
-            let mut lines = text.lines();
-            let name = lines.next().unwrap_or("").trim();
-            if !name.is_empty() {
-                self.shared.select_profile(name);
-            }
-            for line in lines {
-                if let Some(z) = line.strip_prefix("zoom ").and_then(|z| z.trim().parse::<f32>().ok()) {
-                    self.shared.set_zoom(z);
-                }
-                // Written after the zoom, so it wins (versions before free resizing read the zoom).
-                if let Some((w, h)) = line.strip_prefix("size ").and_then(|s| s.trim().split_once(' ')) {
-                    if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
-                        self.shared.set_editor_size(w, h);
-                    }
-                }
-            }
-        }
+        self.shared.load_state(&bytes);
         kResultOk
     }
 
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         let Some(stream) = ComRef::from_raw(state) else { return kInvalidArgument };
-        let mut bytes = STATE_MAGIC.to_vec();
-        bytes.extend_from_slice(self.shared.profile_name().as_bytes());
-        bytes.push(b'\n');
-        // The editor's size: a zoom for a 16:9 size (which older versions read too), and the size
-        // itself for any other shape.
-        let zoom = self.shared.zoom();
-        let (w, h) = self.shared.editor_size();
-        let wide = (w / session::EDITOR_SIZE.0 - h / session::EDITOR_SIZE.1).abs() > 0.002;
-        if (zoom - 1.0).abs() > 0.001 || wide {
-            bytes.extend_from_slice(format!("zoom {zoom:.3}\n").as_bytes());
-        }
-        if wide {
-            bytes.extend_from_slice(format!("size {w:.0} {h:.0}\n").as_bytes());
-        }
+        let bytes = self.shared.save_state();
         let mut written = 0;
         if stream.write(bytes.as_ptr() as *mut c_void, bytes.len() as i32, &mut written) == kResultOk {
             kResultOk
@@ -328,14 +295,11 @@ impl Modometer {
     /// Counts the block's note-ons, with the host's tempo and the hi-hat pedal. Audio thread.
     unsafe fn count(&self, data: &ProcessData, guard: &mut Guard, clock: u64) {
         // The host's tempo, while its transport plays.
-        guard.host_bpm_x10 = match data.processContext.as_ref() {
-            Some(ctx) => {
-                use ProcessContext_::StatesAndFlags_::{kPlaying, kTempoValid};
-                let ok = ctx.state & kPlaying != 0 && ctx.state & kTempoValid != 0;
-                if ok && ctx.tempo.is_finite() && ctx.tempo > 0.0 { (ctx.tempo * 10.0).round().min(9990.0) as u16 } else { 0 }
-            }
-            None => 0,
-        };
+        let (playing, bpm) = data.processContext.as_ref().map_or((false, 0.0), |ctx| {
+            use ProcessContext_::StatesAndFlags_::{kPlaying, kTempoValid};
+            (ctx.state & kPlaying != 0 && ctx.state & kTempoValid != 0, ctx.tempo)
+        });
+        guard.set_host_tempo(playing, bpm);
 
         // Hi-hat pedal changes this block: (sample offset, 0-127), in order. A fixed array, so
         // nothing is allocated.

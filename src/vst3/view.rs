@@ -13,12 +13,11 @@ use std::ffi::{c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle, XlibWindowHandle};
 use vst3::Class;
 use vst3::Steinberg::*;
 
 use crate::session::{self, Shared};
-use crate::ui::{self, Editor, Options};
+use crate::ui::{self, Editor, Options, Parent};
 
 pub struct View {
     shared: Arc<Shared>,
@@ -53,15 +52,6 @@ impl View {
     fn unscaled(&self, w: i32, h: i32) -> (f32, f32) {
         let s = self.scale.get();
         (w as f32 / s, h as f32 / s)
-    }
-}
-
-struct Parent(u64);
-
-impl HasWindowHandle for Parent {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let raw = RawWindowHandle::Xlib(XlibWindowHandle::new(self.0 as _));
-        Ok(unsafe { WindowHandle::borrow_raw(raw) })
     }
 }
 
